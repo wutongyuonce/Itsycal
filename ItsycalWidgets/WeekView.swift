@@ -5,6 +5,7 @@ struct WeekView: View {
     private let compact: Bool
     private let calendar = WeekDates.calendar
     private var date: Date { state.now }
+    private var layout: WidgetLayout { WidgetLayout(compact: compact) }
 
     /// `shown` is any date inside the week to display.
     init(date: Date, shown: Date, snapshot: WeekSnapshot?, compact: Bool) {
@@ -13,11 +14,11 @@ struct WeekView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: compact ? 4 : 8) {
+        VStack(alignment: .leading, spacing: layout.spacing) {
             PeriodHeader(state: state, compact: compact, calendar: calendar)
             columns
         }
-        .padding(compact ? 8 : 16)
+        .padding(layout.padding)
     }
 
     private var columns: some View {
@@ -74,7 +75,7 @@ struct WeekView: View {
                         Text("无日程").font(.system(size: compact ? 9 : 10)).foregroundStyle(.tertiary)
                     } else {
                         ForEach(Array(events.prefix(capacity).enumerated()), id: \.offset) { _, event in
-                            Link(destination: link) { eventRow(event) }.buttonStyle(.plain)
+                            Link(destination: link) { eventRow(event, dim: today && event.isEndedOnDay(at: date)) }.buttonStyle(.plain)
                         }
                         if hidden > 0 {
                             Link(destination: link) {

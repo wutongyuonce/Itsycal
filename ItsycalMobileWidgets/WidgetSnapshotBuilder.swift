@@ -30,17 +30,19 @@ enum WidgetSnapshotBuilder {
 
     /// A snapshot with a bucket for every day of `interval` (empty days too,
     /// since a missing bucket means incomplete data), or an empty one with
-    /// the status explaining why there is no data.
+    /// the status explaining why there is no data. Nil items mean a failed
+    /// read, distinct from a successful empty calendar.
     static func snapshot(
-        items: [WidgetSourceItem],
+        items: [WidgetSourceItem]?,
         interval: DateInterval,
         weekStart: Int,
         status: String,
         calendar: Calendar,
         generatedAt: Date
     ) -> WeekSnapshot {
+        let status = status == "ready" && items == nil ? "unavailable" : status
         var placed: [String: [Placed]] = [:]
-        if status == "ready" {
+        if status == "ready", let items {
             var day = interval.start
             while day < interval.end {
                 placed[WeekDates.key(day, calendar: calendar)] = []

@@ -64,7 +64,7 @@ struct PeriodHeader: View {
                     .font(.system(size: compact ? 9 : 10)).foregroundStyle(.secondary)
             }
         }
-        .frame(height: compact ? 16 : 18)
+        .frame(height: WidgetLayout(compact: compact).headerHeight)
         .padding(.horizontal, 3)
     }
 

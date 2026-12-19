@@ -15,6 +15,7 @@ struct MobileItemEditor: View {
     private let hasCustomRepeat: Bool
     private let isMissing: Bool
     private let originalDraft: AIProposedItem?
+    private let baseline: MobileEventStore.NativeSnapshot?
 
     private enum Action { case save, delete }
 
@@ -28,6 +29,7 @@ struct MobileItemEditor: View {
         hasCustomRepeat = editable?.hasCustomRepeat ?? false
         isMissing = existing != nil && editable == nil
         originalDraft = editable?.draft
+        baseline = editable?.baseline
     }
 
     private var isReadOnly: Bool { isMissing || existing?.isEditable == false }
@@ -223,9 +225,10 @@ struct MobileItemEditor: View {
                 case (.save, nil):
                     try eventStore.applyBatchChanges([item])
                 case (.save, let existing?):
-                    try eventStore.update(existing.ref, to: item, futureOccurrences: futureOccurrences)
+                    guard let baseline else { throw AICodeModeError.llmError("无法确认打开时的原始内容。") }
+                    try eventStore.update(existing.ref, to: item, baseline: baseline, futureOccurrences: futureOccurrences)
                 case (.delete, let existing?):
-                    try eventStore.delete(existing.ref, futureOccurrences: futureOccurrences)
+                    try eventStore.delete(existing.ref, futureOccurrences: futureOccurrences, baseline: baseline)
                 case (.delete, nil):
                     break
                 }

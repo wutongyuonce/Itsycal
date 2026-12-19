@@ -5,7 +5,7 @@ import SwiftUI
 import WidgetKit
 
 /// Identifies one item in the store: an event occurrence (by identifier and
-/// start) or a reminder. The title is a fallback when the identifier is gone.
+/// start) or a reminder. Only refs without an identifier may match by title.
 struct MobileItemRef: Equatable {
     let kind: AIProposedKind
     let id: String
@@ -36,6 +36,125 @@ final class MobileEventStore: ObservableObject {
         let isRecurring: Bool
         /// A recurrence the simple repeat picker can't represent; it is kept as is.
         let hasCustomRepeat: Bool
+        let baseline: NativeSnapshot
+    }
+
+    /// Detached native values, shared by conflict checks and undo. AI drafts omit
+    /// fields such as completion, custom rules and location/absolute alarms.
+    struct NativeSnapshot: Equatable {
+        let kind: AIProposedKind
+        let calendarID: String
+        let title: String?
+        let location: String?
+        let url: URL?
+        let notes: String?
+        let start: Date?
+        let end: Date?
+        let allDay: Bool
+        let timeZone: TimeZone?
+        let structuredLocation: EKStructuredLocation?
+        let availability: EKEventAvailability
+        let due: DateComponents?
+        let dueDate: Date?
+        let reminderStart: DateComponents?
+        let completed: Bool
+        let completionDate: Date?
+        let priority: Int
+        var rules: [EKRecurrenceRule]
+        let alarms: [EKAlarm]
+
+        init(_ object: EKCalendarItem) {
+            let event = object as? EKEvent
+            let reminder = object as? EKReminder
+            kind = event == nil ? .reminder : .event
+            calendarID = object.calendar.calendarIdentifier
+            title = object.title
+            location = object.location
+            url = object.url
+            notes = object.notes
+            start = event?.startDate
+            end = event?.endDate
+            allDay = event?.isAllDay ?? false
+            timeZone = event?.timeZone
+            structuredLocation = event?.structuredLocation?.copy() as? EKStructuredLocation
+            availability = event?.availability ?? .notSupported
+            due = reminder?.dueDateComponents
+            dueDate = reminder?.dueDateAndHasTime?.date
+            reminderStart = reminder?.startDateComponents
+            completed = reminder?.isCompleted ?? false
+            completionDate = reminder?.completionDate
+            priority = reminder?.priority ?? 0
+            rules = (object.recurrenceRules ?? []).map { $0.copy() as! EKRecurrenceRule }
+            alarms = (object.alarms ?? []).map(Self.copyAlarm)
+        }
+
+        private static func copyAlarm(_ alarm: EKAlarm) -> EKAlarm {
+            let copy = alarm.copy() as! EKAlarm
+            copy.structuredLocation = alarm.structuredLocation?.copy() as? EKStructuredLocation
+            copy.proximity = alarm.proximity
+            #if os(macOS)
+            if let email = alarm.emailAddress { copy.emailAddress = email }
+            else if let sound = alarm.soundName { copy.soundName = sound }
+            #endif
+            return copy
+        }
+
+        private static func value(_ value: Any?) -> Any { value ?? NSNull() }
+        private static func locationValues(_ location: EKStructuredLocation?) -> NSArray {
+            [value(location?.title), value(location?.geoLocation?.coordinate.latitude), value(location?.geoLocation?.coordinate.longitude), value(location?.radius)] as NSArray
+        }
+        private static func ruleValues(_ rule: EKRecurrenceRule) -> NSArray {
+            [rule.calendarIdentifier, rule.frequency.rawValue, rule.interval, rule.firstDayOfTheWeek,
+             value(rule.daysOfTheWeek?.map { [$0.dayOfTheWeek.rawValue, $0.weekNumber] }),
+             value(rule.daysOfTheMonth), value(rule.monthsOfTheYear), value(rule.weeksOfTheYear),
+             value(rule.daysOfTheYear), value(rule.setPositions), value(rule.recurrenceEnd?.endDate),
+             rule.recurrenceEnd?.occurrenceCount ?? 0] as NSArray
+        }
+        private static func alarmValues(_ alarm: EKAlarm) -> NSArray {
+            var values: [Any] = [value(alarm.absoluteDate), alarm.absoluteDate != nil ? 0 : alarm.relativeOffset, alarm.proximity.rawValue, locationValues(alarm.structuredLocation)]
+            #if os(macOS)
+            values += [value(alarm.emailAddress), value(alarm.soundName)]
+            #endif
+            return values as NSArray
+        }
+        static func == (a: Self, b: Self) -> Bool {
+            a.kind == b.kind && a.calendarID == b.calendarID && a.title == b.title && a.location == b.location && a.url == b.url && a.notes == b.notes &&
+            a.start == b.start && a.end == b.end && a.allDay == b.allDay && a.timeZone == b.timeZone && a.availability == b.availability &&
+            locationValues(a.structuredLocation).isEqual(locationValues(b.structuredLocation)) && a.due == b.due && a.reminderStart == b.reminderStart &&
+            a.completed == b.completed && a.completionDate == b.completionDate && a.priority == b.priority &&
+            NSCountedSet(array: a.rules.map(ruleValues)).isEqual(NSCountedSet(array: b.rules.map(ruleValues))) &&
+            NSCountedSet(array: a.alarms.map(alarmValues)).isEqual(NSCountedSet(array: b.alarms.map(alarmValues)))
+        }
+
+        func restore(_ object: EKCalendarItem, calendar: EKCalendar) {
+            object.calendar = calendar
+            object.title = title
+            if (object.location ?? "") != (location ?? "") { object.location = location }
+            object.url = url
+            object.notes = notes
+            if !NSCountedSet(array: (object.recurrenceRules ?? []).map(Self.ruleValues)).isEqual(NSCountedSet(array: rules.map(Self.ruleValues))) {
+                object.recurrenceRules = rules.map { $0.copy() as! EKRecurrenceRule }
+            }
+            if !NSCountedSet(array: (object.alarms ?? []).map(Self.alarmValues)).isEqual(NSCountedSet(array: alarms.map(Self.alarmValues))) {
+                object.alarms = alarms.map(Self.copyAlarm)
+            }
+            if let event = object as? EKEvent {
+                event.isAllDay = allDay
+                event.startDate = start
+                event.endDate = end
+                event.timeZone = timeZone
+                if !Self.locationValues(event.structuredLocation).isEqual(Self.locationValues(structuredLocation)) {
+                    event.structuredLocation = structuredLocation?.copy() as? EKStructuredLocation
+                }
+                if availability != .notSupported { event.availability = availability }
+            } else if let reminder = object as? EKReminder {
+                reminder.dueDateComponents = due
+                reminder.startDateComponents = reminderStart
+                reminder.priority = priority
+                if reminder.isCompleted != completed { reminder.isCompleted = completed }
+                if let completionDate { reminder.completionDate = completionDate }
+            }
+        }
     }
 
     @Published private(set) var calendarAuthorized = false
@@ -43,19 +162,16 @@ final class MobileEventStore: ObservableObject {
     @Published var calendars: [CalendarSourceEntry] = []
     @Published private(set) var visibleMonth = Date()
     @Published private(set) var selectedDate = Date()
-    @Published var weekStartDOW: Int = {
-        let saved = UserDefaults.standard.object(forKey: "WeekStartDOW") as? Int
-        return saved ?? max(0, min(6, Calendar.current.firstWeekday - 1))
-    }() {
+    @Published var weekStartDOW: Int {
         didSet {
-            UserDefaults.standard.set(weekStartDOW, forKey: "WeekStartDOW")
+            defaults.set(weekStartDOW, forKey: "WeekStartDOW")
             reloadVisibleRange()
         }
     }
-    @Published var agendaDays: Int = (UserDefaults.standard.object(forKey: "MobileAgendaDays") as? Int) ?? 7 {
+    @Published var agendaDays: Int {
         didSet {
             extraAgendaDays = 0
-            UserDefaults.standard.set(agendaDays, forKey: "MobileAgendaDays")
+            defaults.set(agendaDays, forKey: "MobileAgendaDays")
             reloadVisibleRange()
         }
     }
@@ -64,12 +180,12 @@ final class MobileEventStore: ObservableObject {
     @Published private(set) var extraAgendaDays = 0
     var totalAgendaDays: Int { max(1, agendaDays) + extraAgendaDays }
     var lookaheadHorizonDays: Int { max(MobileCalendarCore.agendaLookaheadDays, totalAgendaDays + 30) }
-    @Published var showWeeks: Bool = UserDefaults.standard.bool(forKey: "ShowWeeks") {
-        didSet { UserDefaults.standard.set(showWeeks, forKey: "ShowWeeks") }
+    @Published var showWeeks: Bool {
+        didSet { defaults.set(showWeeks, forKey: "ShowWeeks") }
     }
-    @Published var showCompletedReminders: Bool = UserDefaults.standard.bool(forKey: "ShowCompletedReminders") {
+    @Published var showCompletedReminders: Bool {
         didSet {
-            UserDefaults.standard.set(showCompletedReminders, forKey: "ShowCompletedReminders")
+            defaults.set(showCompletedReminders, forKey: "ShowCompletedReminders")
             reloadVisibleRange()
         }
     }
@@ -80,56 +196,101 @@ final class MobileEventStore: ObservableObject {
     /// A failed write the user didn't start from a form (undo, swipe delete), shown as an alert.
     @Published var lastError: String?
 
+    private final class UndoTarget {
+        var ref: MobileItemRef
+        var expected: NativeSnapshot
+        init(_ ref: MobileItemRef, _ expected: NativeSnapshot) {
+            self.ref = ref
+            self.expected = expected
+        }
+    }
+    private enum UndoChange {
+        case remove(UndoTarget, future: Bool)
+        case recreate(MobileItemRef, NativeSnapshot)
+        case replace(UndoTarget, NativeSnapshot, EKSpan)
+        case advancedReminder(UndoTarget, NativeSnapshot, Date)
+
+        var target: UndoTarget? {
+            switch self {
+            case .remove(let target, _), .replace(let target, _, _), .advancedReminder(let target, _, _): return target
+            case .recreate: return nil
+            }
+        }
+    }
     private struct UndoEntry {
         let summary: String
-        let perform: (MobileEventStore) -> Void
+        let changes: [UndoChange]
+    }
+    private final class ReminderFetch {
+        let id = UUID()
+        let continuation: CheckedContinuation<[EKReminder], Error>
+        var token: Any?
+        init(_ continuation: CheckedContinuation<[EKReminder], Error>) { self.continuation = continuation }
     }
 
-    private let store = EKEventStore()
+    private let store: EKEventStore
+    private let defaults: UserDefaults
+    private let authorizationStatus: (EKEntityType) -> EKAuthorizationStatus
+    private let makeItem: (AIProposedKind, EKEventStore) -> EKCalendarItem
+    private let observeChanges: Bool
     private let selectedCalendarsKey = "SelectedCalendars"
     private var undoStack: [UndoEntry] = [] {
         didSet { topUndoSummary = undoStack.last?.summary }
     }
     private var isPerformingUndo = false
-    private var storeObserver: NSObjectProtocol?
-    /// Bumped on every reload so a slow reminder fetch can't overwrite a newer one.
+    private var observers: [NSObjectProtocol] = []
+    private var reminderFetch: ReminderFetch?
+    /// Bumped before cancelling, so resumed obsolete tasks cannot start another stage.
     private var reloadGeneration = 0
 
-    init() {
+    init(store: EKEventStore = EKEventStore(), defaults: UserDefaults = .standard, observeChanges: Bool = true,
+         authorizationStatus: @escaping (EKEntityType) -> EKAuthorizationStatus = EKEventStore.authorizationStatus(for:),
+         makeItem: @escaping (AIProposedKind, EKEventStore) -> EKCalendarItem = { kind, store in
+             kind == .event ? EKEvent(eventStore: store) : EKReminder(eventStore: store)
+         }) {
+        self.store = store
+        self.defaults = defaults
+        self.observeChanges = observeChanges
+        self.authorizationStatus = authorizationStatus
+        self.makeItem = makeItem
+        let savedDOW = defaults.object(forKey: "WeekStartDOW") as? Int
+        self.weekStartDOW = savedDOW ?? max(0, min(6, Calendar.current.firstWeekday - 1))
+        self.agendaDays = (defaults.object(forKey: "MobileAgendaDays") as? Int) ?? 7
+        self.showWeeks = defaults.bool(forKey: "ShowWeeks")
+        self.showCompletedReminders = defaults.bool(forKey: "ShowCompletedReminders")
         refreshAuthorizationStatus()
-        storeObserver = NotificationCenter.default.addObserver(
-            forName: .EKEventStoreChanged,
-            object: store,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.reloadAll()
-            }
+        guard observeChanges else { return }
+        for name in [Notification.Name.EKEventStoreChanged, .NSCalendarDayChanged, .NSSystemTimeZoneDidChange] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: name == .EKEventStoreChanged ? store : nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.reloadAll() }
+            })
         }
     }
 
     deinit {
-        if let storeObserver {
-            NotificationCenter.default.removeObserver(storeObserver)
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        if let request = reminderFetch {
+            if let token = request.token { store.cancelFetchRequest(token) }
+            request.continuation.resume(throwing: CancellationError())
         }
     }
 
     // MARK: - Access
 
     func refreshAuthorizationStatus() {
-        calendarAuthorized = EKEventStore.authorizationStatus(for: .event) == .fullAccess
-        remindersAuthorized = EKEventStore.authorizationStatus(for: .reminder) == .fullAccess
+        calendarAuthorized = authorizationStatus(.event) == .fullAccess
+        remindersAuthorized = authorizationStatus(.reminder) == .fullAccess
     }
 
     func requestInitialAccess() async {
-        if EKEventStore.authorizationStatus(for: .event) == .notDetermined {
+        if authorizationStatus(.event) == .notDetermined {
             _ = try? await store.requestFullAccessToEvents()
         }
         reloadAll()
     }
 
     func requestRemindersAccess() async -> Bool {
-        if EKEventStore.authorizationStatus(for: .reminder) == .notDetermined {
+        if authorizationStatus(.reminder) == .notDetermined {
             _ = try? await store.requestFullAccessToReminders()
         }
         reloadAll()
@@ -181,7 +342,7 @@ final class MobileEventStore: ObservableObject {
     func toggleCalendarSelection(id: String) {
         guard let idx = calendars.firstIndex(where: { $0.id == id }) else { return }
         calendars[idx].isSelected.toggle()
-        UserDefaults.standard.set(calendars.filter(\.isSelected).map(\.id), forKey: selectedCalendarsKey)
+        defaults.set(calendars.filter(\.isSelected).map(\.id), forKey: selectedCalendarsKey)
         reloadVisibleRange()
     }
 
@@ -205,27 +366,29 @@ final class MobileEventStore: ObservableObject {
         refreshAuthorizationStatus()
         loadCalendars()
         reloadVisibleRange()
-        WidgetCenter.shared.reloadAllTimelines()
+        if observeChanges { WidgetCenter.shared.reloadAllTimelines() }
     }
 
     private func loadCalendars() {
-        let savedIDs = Set(UserDefaults.standard.stringArray(forKey: selectedCalendarsKey) ?? [])
-        let hasSavedPreference = UserDefaults.standard.object(forKey: selectedCalendarsKey) != nil
+        let savedIDs = Set(defaults.stringArray(forKey: selectedCalendarsKey) ?? [])
+        let hasSavedPreference = defaults.object(forKey: selectedCalendarsKey) != nil
         var entries: [CalendarSourceEntry] = []
         var seen = Set<String>()
 
         func append(_ type: EKEntityType, sourceSuffix: String) {
             let sorted = store.calendars(for: type).sorted {
-                if $0.source.sourceIdentifier == $1.source.sourceIdentifier {
+                let s0 = $0.source?.sourceIdentifier ?? ""
+                let s1 = $1.source?.sourceIdentifier ?? ""
+                if s0 == s1 {
                     return $0.title.localizedStandardCompare($1.title) == .orderedAscending
                 }
-                return $0.source.title.localizedStandardCompare($1.source.title) == .orderedAscending
+                return ($0.source?.title ?? "").localizedStandardCompare($1.source?.title ?? "") == .orderedAscending
             }
             for cal in sorted where seen.insert(cal.calendarIdentifier).inserted {
                 entries.append(CalendarSourceEntry(
                     id: cal.calendarIdentifier,
                     title: cal.title,
-                    sourceTitle: cal.source.title + sourceSuffix,
+                    sourceTitle: (cal.source?.title ?? "") + sourceSuffix,
                     allowsEvents: type == .event,
                     allowsReminders: cal.allowedEntityTypes.contains(.reminder),
                     allowsModifications: cal.allowsContentModifications,
@@ -239,7 +402,7 @@ final class MobileEventStore: ObservableObject {
 
         calendars = entries
         if !hasSavedPreference && !entries.isEmpty {
-            UserDefaults.standard.set(entries.map(\.id), forKey: selectedCalendarsKey)
+            defaults.set(entries.map(\.id), forKey: selectedCalendarsKey)
         }
     }
 
@@ -247,56 +410,39 @@ final class MobileEventStore: ObservableObject {
 
     /// Fetches the visible month grid plus the agenda days after the selected date.
     func reloadVisibleRange() {
+        // Undo may be locating a completed copy in the same single fetch slot.
+        // Its defer refreshes everything after the atomic write (or failure).
+        guard !isPerformingUndo else { return }
         reloadGeneration += 1
+        cancelReminderFetch()
         let generation = reloadGeneration
         let cal = Calendar.autoupdatingCurrent
-        let gridWeeks = MobileCalendarCore.monthGrid(containing: visibleMonth, weekStartDOW: weekStartDOW, calendar: cal)
-        guard let firstGridDay = gridWeeks.first?.first, let lastGridDay = gridWeeks.last?.last else { return }
-
-        let selectedStart = cal.startOfDay(for: selectedDate)
-        let agendaEnd = cal.date(byAdding: .day, value: lookaheadHorizonDays, to: selectedStart)!
-        let rangeStart = min(firstGridDay, selectedStart)
-        let rangeEnd = max(cal.date(byAdding: .day, value: 1, to: lastGridDay)!, agendaEnd)
+        let ranges = MobileCalendarCore.fetchRanges(visibleMonth: visibleMonth, selectedDate: selectedDate, weekStartDOW: weekStartDOW, lookaheadDays: lookaheadHorizonDays, calendar: cal)
         let selectedCalIDs = Set(calendars.filter(\.isSelected).map(\.id))
         var bucket: [Date: [MobileAgendaItem]] = [:]
 
         if calendarAuthorized {
             let ekCals = store.calendars(for: .event).filter { selectedCalIDs.contains($0.calendarIdentifier) }
-            if !ekCals.isEmpty {
-                let predicate = store.predicateForEvents(withStart: rangeStart, end: rangeEnd, calendars: ekCals)
+            var seen = Set<String>()
+            for range in MobileCalendarCore.eventQueryChunks(ranges, calendar: cal) where !ekCals.isEmpty {
+                let predicate = store.predicateForEvents(withStart: range.start, end: range.end, calendars: ekCals)
                 for ev in store.events(matching: predicate) {
                     let targetID = Self.identifier(of: ev)
+                    guard seen.insert("\(targetID)-\(ev.startDate.timeIntervalSince1970)").inserted else { continue }
                     let rgb = ev.calendar.rgb
                     let meeting = MobileCalendarCore.detectMeetingURL(in: [ev.location, ev.url?.absoluteString, ev.notes])
-                    let covered = DayItems.coveredDays(
-                        start: ev.startDate,
-                        end: ev.endDate,
-                        isAllDay: ev.isAllDay,
-                        rangeStart: rangeStart,
-                        rangeEnd: rangeEnd,
-                        calendar: cal
-                    )
-                    for cov in covered {
-                        bucket[cov.day, default: []].append(MobileAgendaItem(
-                            id: "\(targetID)-\(ev.startDate.timeIntervalSince1970)-\(cov.day.timeIntervalSince1970)",
-                            targetIdentifier: targetID,
-                            kind: .event,
-                            title: ev.title ?? "",
-                            day: cov.day,
-                            startDate: ev.startDate,
-                            endDate: ev.endDate,
-                            isAllDay: cov.spansWholeDay,
-                            isRealAllDay: ev.isAllDay,
-                            hasTime: !ev.isAllDay,
-                            calendarID: ev.calendar.calendarIdentifier,
-                            calendarTitle: ev.calendar.title,
-                            colorRGB: rgb,
-                            location: ev.location,
-                            notes: ev.notes,
-                            meetingURL: meeting,
-                            isEditable: ev.calendar.allowsContentModifications,
-                            isRecurring: ev.hasRecurrenceRules
-                        ))
+                    for visible in ranges {
+                        for cov in DayItems.coveredDays(start: ev.startDate, end: ev.endDate, isAllDay: ev.isAllDay, rangeStart: visible.start, rangeEnd: visible.end, calendar: cal) {
+                            bucket[cov.day, default: []].append(MobileAgendaItem(
+                                id: "\(targetID)-\(ev.startDate.timeIntervalSince1970)-\(cov.day.timeIntervalSince1970)",
+                                targetIdentifier: targetID, kind: .event, title: ev.title ?? "", day: cov.day,
+                                startDate: ev.startDate, endDate: ev.endDate, isAllDay: cov.spansWholeDay,
+                                isRealAllDay: ev.isAllDay, hasTime: !ev.isAllDay,
+                                calendarID: ev.calendar.calendarIdentifier, calendarTitle: ev.calendar.title,
+                                colorRGB: rgb, location: ev.location, notes: ev.notes, meetingURL: meeting,
+                                isEditable: ev.calendar.allowsContentModifications, isRecurring: ev.hasRecurrenceRules
+                            ))
+                        }
                     }
                 }
             }
@@ -309,27 +455,61 @@ final class MobileEventStore: ObservableObject {
             finalizeBuckets(bucket, overdue: [])
             return
         }
+        let includeCompleted = showCompletedReminders
         Task {
-            let reminders = await fetchReminders(in: remLists, includeCompleted: showCompletedReminders)
-            guard generation == reloadGeneration else { return }
-            mergeReminders(reminders, rangeStart: rangeStart, rangeEnd: rangeEnd, baseBucket: bucket)
+            do {
+                guard generation == reloadGeneration else { return }
+                let reminders = try await fetchReminders(in: remLists, includeCompleted: includeCompleted, generation: generation)
+                guard generation == reloadGeneration else { return }
+                mergeReminders(reminders, ranges: ranges, baseBucket: bucket)
+            } catch is CancellationError {
+                // Cancellation belongs to a superseded refresh, never to the user.
+            } catch {
+                guard generation == reloadGeneration else { return }
+                finalizeBuckets(bucket, overdue: [])
+                report(error)
+            }
         }
     }
 
-    private func fetchReminders(in lists: [EKCalendar], includeCompleted: Bool) async -> [EKReminder] {
-        let incomplete: [EKReminder] = await withCheckedContinuation { cont in
-            let pred = store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: lists)
-            store.fetchReminders(matching: pred) { cont.resume(returning: $0 ?? []) }
+    private func cancelReminderFetch() {
+        guard let request = reminderFetch else { return }
+        reminderFetch = nil
+        if let token = request.token { store.cancelFetchRequest(token) }
+        // EventKit promises no callback after cancellation; settle it ourselves.
+        request.continuation.resume(throwing: CancellationError())
+    }
+
+    private func fetchReminders(matching predicate: NSPredicate) async throws -> [EKReminder] {
+        cancelReminderFetch()
+        return try await withCheckedThrowingContinuation { continuation in
+            let request = ReminderFetch(continuation)
+            reminderFetch = request
+            request.token = store.fetchReminders(matching: predicate) { [weak self] reminders in
+                Task { @MainActor in
+                    guard let self, self.reminderFetch?.id == request.id else { return }
+                    self.reminderFetch = nil
+                    if let reminders {
+                        request.continuation.resume(returning: reminders)
+                    } else {
+                        request.continuation.resume(throwing: AICodeModeError.llmError("读取提醒事项失败，请重试。"))
+                    }
+                }
+            }
         }
+    }
+
+    private func fetchReminders(in lists: [EKCalendar], includeCompleted: Bool, generation: Int) async throws -> [EKReminder] {
+        guard generation == reloadGeneration else { throw CancellationError() }
+        let incomplete = try await fetchReminders(matching: store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: lists))
+        guard generation == reloadGeneration else { throw CancellationError() }
         guard includeCompleted else { return incomplete }
-        let completed: [EKReminder] = await withCheckedContinuation { cont in
-            let pred = store.predicateForCompletedReminders(withCompletionDateStarting: nil, ending: nil, calendars: lists)
-            store.fetchReminders(matching: pred) { cont.resume(returning: $0 ?? []) }
-        }
+        let completed = try await fetchReminders(matching: store.predicateForCompletedReminders(withCompletionDateStarting: nil, ending: nil, calendars: lists))
+        guard generation == reloadGeneration else { throw CancellationError() }
         return incomplete + completed
     }
 
-    private func mergeReminders(_ reminders: [EKReminder], rangeStart: Date, rangeEnd: Date, baseBucket: [Date: [MobileAgendaItem]]) {
+    private func mergeReminders(_ reminders: [EKReminder], ranges: [DateInterval], baseBucket: [Date: [MobileAgendaItem]]) {
         let cal = Calendar.autoupdatingCurrent
         let todayStart = cal.startOfDay(for: Date())
         var bucket = baseBucket
@@ -365,7 +545,7 @@ final class MobileEventStore: ObservableObject {
             if isOverdue {
                 overdue.append(item(id: "overdue-\(rem.calendarItemIdentifier)", overdue: true))
             }
-            if day >= rangeStart && day < rangeEnd {
+            if ranges.contains(where: { day >= $0.start && day < $0.end }) {
                 bucket[day, default: []].append(item(id: "rem-\(rem.calendarItemIdentifier)", overdue: false))
             }
         }
@@ -381,13 +561,21 @@ final class MobileEventStore: ObservableObject {
     // MARK: - Editing
 
     func toggleReminderCompletion(_ item: MobileAgendaItem) {
-        guard item.kind == .reminder,
-              let rem = store.calendarItem(withIdentifier: item.targetIdentifier) as? EKReminder else { return }
-        rem.isCompleted.toggle()
-        let summary = "\(rem.isCompleted ? "勾选完成" : "取消完成")提醒事项「\(item.title)」"
         do {
-            try store.save(rem, commit: true)
-            registerUndo(summary: summary) { $0.toggleReminderCompletion(item) }
+            try requireIdle()
+            guard item.kind == .reminder, let reminder = resolve(item.ref) as? EKReminder else { throw missing(item.title) }
+            try requireWritable(reminder)
+            let before = NativeSnapshot(reminder)
+            let completing = !reminder.isCompleted
+            let savedAt = Date()
+            reminder.isCompleted = completing
+            try store.save(reminder, commit: true)
+            let target = UndoTarget(Self.ref(of: reminder), NativeSnapshot(reminder))
+            let change: UndoChange = completing && !reminder.isCompleted
+                ? .advancedReminder(target, before, savedAt)
+                : .replace(target, before, .thisEvent)
+            rebind(item.ref, to: target.ref)
+            registerUndo(summary: "\(completing ? "勾选完成" : "取消完成")提醒事项「\(item.title)」", changes: [change])
         } catch {
             store.reset()
             report(error)
@@ -400,123 +588,114 @@ final class MobileEventStore: ObservableObject {
     }
 
     func editableItem(for ref: MobileItemRef) -> EditableItem? {
-        switch resolve(ref) {
-        case let ev as EKEvent:
-            let rule = ev.recurrenceRules?.first
-            return EditableItem(
-                draft: Self.snapshot(from: ev),
-                isRecurring: ev.hasRecurrenceRules,
-                hasCustomRepeat: rule != nil && Self.repeatFrequency(of: rule) == nil
-            )
-        case let rem as EKReminder:
-            let rule = rem.recurrenceRules?.first
-            return EditableItem(
-                draft: Self.snapshot(from: rem),
-                isRecurring: rem.hasRecurrenceRules,
-                hasCustomRepeat: rule != nil && Self.repeatFrequency(of: rule) == nil
-            )
-        default:
-            return nil
-        }
+        guard let object = resolve(ref) else { return nil }
+        let rule = object.recurrenceRules?.first
+        let draft: AIProposedItem
+        if let event = object as? EKEvent { draft = Self.snapshot(from: event) }
+        else if let reminder = object as? EKReminder { draft = Self.snapshot(from: reminder) }
+        else { return nil }
+        return EditableItem(draft: draft, isRecurring: object.hasRecurrenceRules,
+                            hasCustomRepeat: (object.recurrenceRules?.count ?? 0) > 1 || (rule != nil && Self.repeatFrequency(of: rule) == nil),
+                            baseline: NativeSnapshot(object))
     }
 
-    /// Saves `draft` over the item. The recurrence is only rewritten when its
-    /// frequency changed, so rules the editor can't represent survive edits.
-    func update(_ ref: MobileItemRef, to draft: AIProposedItem, futureOccurrences: Bool) throws {
-        guard let object = resolve(ref) else {
-            throw AICodeModeError.llmError("未找到「\(ref.title)」，它可能已被删除。")
-        }
-        let previous: AIProposedItem
+    /// Check the opening native state before touching any field, including on a no-op.
+    func update(_ ref: MobileItemRef, to draft: AIProposedItem, baseline: NativeSnapshot, futureOccurrences: Bool) throws {
+        try requireIdle()
+        guard let object = resolve(ref) else { throw missing(ref.title) }
+        let before = NativeSnapshot(object)
+        guard before == baseline, draft.kind == ref.kind else { throw conflict(ref.title) }
+        try requireWritable(object)
+        let previous = (object as? EKEvent).map(Self.snapshot(from:)) ?? Self.snapshot(from: object as! EKReminder)
+        guard draft.hasMeaningfulChanges(comparedTo: previous, calendar: .autoupdatingCurrent) else { return }
+        let repeatChanged = draft.repeatFrequency != previous.repeatFrequency
+        let span: EKSpan = (futureOccurrences || repeatChanged) && object.hasRecurrenceRules ? .futureEvents : .thisEvent
         do {
-            switch object {
-            case let ev as EKEvent:
-                previous = Self.snapshot(from: ev)
-                guard draft.hasMeaningfulChanges(comparedTo: previous, calendar: .autoupdatingCurrent) else { return }
-                // A changed repeat always applies to the series; EventKit can't
-                // give a single occurrence its own recurrence.
-                let repeatChanged = draft.repeatFrequency != previous.repeatFrequency
-                let span: EKSpan = (futureOccurrences || repeatChanged) && ev.hasRecurrenceRules ? .futureEvents : .thisEvent
-                try fill(ev, from: draft, updateRecurrence: repeatChanged)
-                try store.save(ev, span: span, commit: true)
-            case let rem as EKReminder:
-                previous = Self.snapshot(from: rem)
-                guard draft.hasMeaningfulChanges(comparedTo: previous, calendar: .autoupdatingCurrent) else { return }
-                try fill(rem, from: draft, updateRecurrence: draft.repeatFrequency != previous.repeatFrequency)
-                try store.save(rem, commit: true)
-            default:
-                return
+            if let event = object as? EKEvent {
+                try fill(event, from: draft, updateRecurrence: repeatChanged)
+                try store.save(event, span: span, commit: true)
+            } else if let reminder = object as? EKReminder {
+                let dueChanged = draft.hasTime != previous.hasTime || draft.isAllDay != previous.isAllDay ||
+                    (draft.hasTime ? abs(draft.startDate.timeIntervalSince(previous.startDate)) >= 30 : !Calendar.autoupdatingCurrent.isDate(draft.startDate, inSameDayAs: previous.startDate))
+                try fill(reminder, from: draft, updateRecurrence: repeatChanged, updateDates: dueChanged || repeatChanged)
+                try store.save(reminder, commit: true)
             }
         } catch {
             store.reset()
             reloadVisibleRange()
             throw error
         }
-        let updated = MobileItemRef(kind: ref.kind, id: Self.identifier(of: object), start: draft.startDate, title: draft.title)
+        let updated = Self.ref(of: object)
+        rebind(ref, to: updated)
         let noun = ref.kind == .reminder ? "提醒事项" : "日程"
-        registerUndo(summary: "修改\(noun)「\(draft.title)」") { store in
-            do { try store.update(updated, to: previous, futureOccurrences: futureOccurrences) } catch { store.report(error) }
-        }
-        select(draft.startDate)
+        registerUndo(summary: "修改\(noun)「\(draft.title)」", changes: [.replace(UndoTarget(updated, NativeSnapshot(object)), before, span)])
+        select(updated.start)
     }
 
-    func delete(_ ref: MobileItemRef, futureOccurrences: Bool) throws {
+    func delete(_ ref: MobileItemRef, futureOccurrences: Bool, baseline: NativeSnapshot? = nil) throws {
+        if let baseline {
+            guard let object = resolve(ref) else { throw missing(ref.title) }
+            guard NativeSnapshot(object) == baseline else { throw conflict(ref.title) }
+        }
         try applyBatchChanges([AIProposedItem(
-            operation: .delete,
-            kind: ref.kind,
-            targetIdentifier: ref.id,
-            deleteFutureOccurrences: futureOccurrences,
-            title: ref.title,
-            startDate: ref.start,
-            endDate: ref.start,
-            calendarID: "",
-            calendarTitle: ""
+            operation: .delete, kind: ref.kind, targetIdentifier: ref.id, deleteFutureOccurrences: futureOccurrences,
+            title: ref.title, startDate: ref.start, endDate: ref.start, calendarID: "", calendarTitle: ""
         )])
     }
 
-    func undo() {
-        guard let entry = undoStack.popLast() else { return }
+    /// Undo is asynchronous only because recurring reminder completion may need
+    /// to locate EventKit's completed copy. No redo entries are registered.
+    func undo() async {
+        guard !isPerformingUndo, let entry = undoStack.last else { return }
         isPerformingUndo = true
-        defer { isPerformingUndo = false }
-        entry.perform(self)
+        reloadGeneration += 1
+        cancelReminderFetch()
+        defer {
+            isPerformingUndo = false
+            reloadVisibleRange()
+        }
+        do {
+            try await performUndo(entry)
+            undoStack.removeLast()
+        } catch {
+            store.reset()
+            report(error)
+        }
     }
 
-    /// Creates and deletes `items` in one commit, or none of them. Registers the
-    /// inverse batch as the undo; undoing it registers the redo the same way.
+    /// One commit, one inverse entry. Native snapshots are captured before
+    /// removals invalidate their objects; identifiers are read after commit.
     func applyBatchChanges(_ items: [AIProposedItem]) throws {
+        try requireIdle()
         guard !items.isEmpty else { return }
-        var inverse: [AIProposedItem] = []
-        var created: [(object: EKCalendarItem, item: AIProposedItem)] = []
-
+        var inverse: [UndoChange] = []
+        var created: [EKCalendarItem] = []
         do {
             for item in items {
                 if item.operation == .delete {
                     let ref = MobileItemRef(kind: item.kind, id: item.targetIdentifier ?? "", start: item.startDate, title: item.title)
-                    switch resolve(ref) {
-                    case let ev as EKEvent:
-                        let future = item.deleteFutureOccurrences && ev.hasRecurrenceRules
-                        var restore = Self.snapshot(from: ev)
-                        if !future {
-                            restore.repeatFrequency = .none
-                            restore.repeatEndDate = nil
-                        }
-                        inverse.append(restore)
-                        try store.remove(ev, span: future ? .futureEvents : .thisEvent, commit: false)
-                    case let rem as EKReminder:
-                        inverse.append(Self.snapshot(from: rem))
-                        try store.remove(rem, commit: false)
-                    default:
-                        throw AICodeModeError.llmError("未找到要删除的「\(item.title)」")
+                    guard let object = resolve(ref) else { throw missing(item.title) }
+                    try requireWritable(object)
+                    var state = NativeSnapshot(object)
+                    if let event = object as? EKEvent {
+                        let future = item.deleteFutureOccurrences && event.hasRecurrenceRules
+                        if !future { state.rules = [] }
+                        inverse.append(.recreate(Self.ref(of: object), state))
+                        try store.remove(event, span: future ? .futureEvents : .thisEvent, commit: false)
+                    } else if let reminder = object as? EKReminder {
+                        inverse.append(.recreate(Self.ref(of: object), state))
+                        try store.remove(reminder, commit: false)
                     }
-                } else if item.kind == .event {
-                    let ev = EKEvent(eventStore: store)
-                    try fill(ev, from: item, updateRecurrence: true)
-                    try store.save(ev, span: .thisEvent, commit: false)
-                    created.append((ev, item))
                 } else {
-                    let rem = EKReminder(eventStore: store)
-                    try fill(rem, from: item, updateRecurrence: true)
-                    try store.save(rem, commit: false)
-                    created.append((rem, item))
+                    let object = makeItem(item.kind, store)
+                    if let event = object as? EKEvent {
+                        try fill(event, from: item, updateRecurrence: true)
+                        try store.save(event, span: .thisEvent, commit: false)
+                    } else if let reminder = object as? EKReminder {
+                        try fill(reminder, from: item, updateRecurrence: true)
+                        try store.save(reminder, commit: false)
+                    }
+                    created.append(object)
                 }
             }
             try store.commit()
@@ -525,32 +704,122 @@ final class MobileEventStore: ObservableObject {
             reloadVisibleRange()
             throw error
         }
+        for object in created {
+            inverse.append(.remove(UndoTarget(Self.ref(of: object), NativeSnapshot(object)), future: object.hasRecurrenceRules))
+        }
+        registerUndo(summary: Self.undoSummary(for: items), changes: inverse)
+        if let first = items.first { select(first.startDate) }
+    }
 
-        // Identifiers are assigned on commit.
-        for (object, item) in created {
-            inverse.append(AIProposedItem(
-                operation: .delete,
-                kind: item.kind,
-                targetIdentifier: Self.identifier(of: object),
-                deleteFutureOccurrences: item.repeatFrequency != .none,
-                title: item.title,
-                startDate: (object as? EKEvent)?.startDate ?? item.startDate,
-                endDate: item.endDate,
-                calendarID: "",
-                calendarTitle: ""
-            ))
-        }
-        registerUndo(summary: Self.undoSummary(for: items)) { store in
-            do { try store.applyBatchChanges(inverse) } catch { store.report(error) }
-        }
-        if let first = items.first {
-            select(first.startDate)
+    private func registerUndo(summary: String, changes: [UndoChange]) {
+        undoStack.append(UndoEntry(summary: summary, changes: changes))
+    }
+
+    private func missing(_ title: String) -> Error { AICodeModeError.llmError("未找到「\(title)」，它可能已被删除。") }
+    private func conflict(_ title: String) -> Error { AICodeModeError.llmError("「\(title)」已在其他地方修改，请重新打开后再操作。") }
+    private func requireIdle() throws {
+        guard !isPerformingUndo else { throw AICodeModeError.llmError("正在撤销，请稍后再试。") }
+    }
+    private func requireWritable(_ object: EKCalendarItem) throws {
+        guard object.calendar.allowsContentModifications else { throw AICodeModeError.llmError("该日历为只读，无法修改。") }
+    }
+    private func checked(_ target: UndoTarget) throws -> EKCalendarItem {
+        guard let object = resolve(target.ref) else { throw missing(target.ref.title) }
+        guard NativeSnapshot(object) == target.expected else { throw conflict(target.ref.title) }
+        try requireWritable(object)
+        return object
+    }
+    private static func ref(of object: EKCalendarItem) -> MobileItemRef {
+        MobileItemRef(kind: object is EKEvent ? .event : .reminder, id: identifier(of: object),
+                      start: (object as? EKEvent)?.startDate ?? (object as? EKReminder)?.dueDateAndHasTime?.date ?? .distantPast,
+                      title: object.title ?? "")
+    }
+
+    /// References belong only to live undo entries. Forward edits move their
+    /// identity; undo also accepts normalization of the state it just restored.
+    private func rebind(_ old: MobileItemRef, to new: MobileItemRef, restored: NativeSnapshot? = nil, actual: NativeSnapshot? = nil) {
+        for entry in undoStack {
+            for change in entry.changes {
+                guard let target = change.target, target.ref.kind == old.kind, target.ref.id == old.id,
+                      old.kind == .reminder || target.ref.start == old.start else { continue }
+                target.ref = new
+                if let restored, let actual, target.expected == restored { target.expected = actual }
+            }
         }
     }
 
-    private func registerUndo(summary: String, _ action: @escaping (MobileEventStore) -> Void) {
-        guard !isPerformingUndo else { return }
-        undoStack.append(UndoEntry(summary: summary, perform: action))
+    private func restore(_ state: NativeSnapshot, to object: EKCalendarItem) throws {
+        guard let calendar = writableEKCalendar(id: state.calendarID, kind: state.kind) else {
+            throw AICodeModeError.llmError("原日历或列表已不存在或不可写入。")
+        }
+        state.restore(object, calendar: calendar)
+    }
+    private func save(_ object: EKCalendarItem, span: EKSpan) throws {
+        if let event = object as? EKEvent { try store.save(event, span: span, commit: false) }
+        else if let reminder = object as? EKReminder { try store.save(reminder, commit: false) }
+    }
+
+    private func performUndo(_ entry: UndoEntry) async throws {
+        if case .advancedReminder(let target, let before, let savedAt) = entry.changes.first, entry.changes.count == 1 {
+            try await undoAdvancedReminder(target, before: before, savedAt: savedAt)
+            return
+        }
+        // Validate the entire batch before staging the first mutation.
+        for change in entry.changes { if let target = change.target { _ = try checked(target) } }
+        var restored: [(MobileItemRef, EKCalendarItem, NativeSnapshot)] = []
+        for change in entry.changes {
+            switch change {
+            case .remove(let target, let future):
+                let object = try checked(target)
+                if let event = object as? EKEvent { try store.remove(event, span: future ? .futureEvents : .thisEvent, commit: false) }
+                else if let reminder = object as? EKReminder { try store.remove(reminder, commit: false) }
+            case .recreate(let ref, let state):
+                let object = makeItem(state.kind, store)
+                try restore(state, to: object)
+                try save(object, span: .thisEvent)
+                restored.append((ref, object, state))
+            case .replace(let target, let state, let span):
+                let object = try checked(target)
+                try restore(state, to: object)
+                try save(object, span: span)
+                restored.append((target.ref, object, state))
+            case .advancedReminder: break
+            }
+        }
+        try store.commit()
+        for (old, object, intended) in restored {
+            rebind(old, to: Self.ref(of: object), restored: intended, actual: NativeSnapshot(object))
+        }
+    }
+
+    /// Like EventCenter's advanced-reminder undo: remove the completed copy
+    /// and restore the original in the same commit, never toggle the next one.
+    private func undoAdvancedReminder(_ target: UndoTarget, before: NativeSnapshot, savedAt: Date) async throws {
+        _ = try checked(target)
+        guard let calendar = store.calendar(withIdentifier: before.calendarID) else { throw missing(target.ref.title) }
+        let predicate = store.predicateForCompletedReminders(withCompletionDateStarting: savedAt.addingTimeInterval(-1), ending: nil, calendars: [calendar])
+        let reminders = try await fetchReminders(matching: predicate)
+        let matches = reminders.filter {
+            $0.calendarItemIdentifier != target.ref.id && $0.isCompleted && !$0.hasRecurrenceRules &&
+            $0.calendar.calendarIdentifier == before.calendarID && $0.title == before.title &&
+            $0.dueDateAndHasTime?.date == before.dueDate && ($0.completionDate ?? .distantPast) >= savedAt.addingTimeInterval(-1)
+        }
+        guard matches.count == 1, let copy = store.calendarItem(withIdentifier: matches[0].calendarItemIdentifier) as? EKReminder,
+              NativeSnapshot(copy) == NativeSnapshot(matches[0]) else { throw conflict(target.ref.title) }
+        try requireWritable(copy)
+        let original = try checked(target)
+        try restore(before, to: original)
+        // Rebuild changed count rules, as EventKit does not persist an edited
+        // recurrenceEnd on a previously saved rule.
+        if before.rules.count == 1, let rule = before.rules.first, (rule.recurrenceEnd?.occurrenceCount ?? 0) > 0 {
+            original.recurrenceRules = [EKRecurrenceRule(recurrenceWith: rule.frequency, interval: rule.interval,
+                daysOfTheWeek: rule.daysOfTheWeek, daysOfTheMonth: rule.daysOfTheMonth, monthsOfTheYear: rule.monthsOfTheYear,
+                weeksOfTheYear: rule.weeksOfTheYear, daysOfTheYear: rule.daysOfTheYear, setPositions: rule.setPositions, end: rule.recurrenceEnd)]
+        }
+        try store.remove(copy, commit: false)
+        try save(original, span: .thisEvent)
+        try store.commit()
+        rebind(target.ref, to: Self.ref(of: original), restored: before, actual: NativeSnapshot(original))
     }
 
     private static func undoSummary(for items: [AIProposedItem]) -> String {
@@ -593,7 +862,7 @@ final class MobileEventStore: ObservableObject {
         }
     }
 
-    private func fill(_ rem: EKReminder, from item: AIProposedItem, updateRecurrence: Bool) throws {
+    private func fill(_ rem: EKReminder, from item: AIProposedItem, updateRecurrence: Bool, updateDates: Bool = true) throws {
         guard let list = writableEKCalendar(id: item.calendarID, kind: .reminder) else {
             throw AICodeModeError.llmError("未找到可写入的提醒事项列表")
         }
@@ -602,19 +871,21 @@ final class MobileEventStore: ObservableObject {
         rem.url = item.urlString.flatMap(URL.init(string:))
         rem.notes = item.notes
         rem.priority = item.priority
-        var gregorian = Calendar(identifier: .gregorian)
-        gregorian.timeZone = .current
-        var units: Set<Calendar.Component> = [.year, .month, .day]
-        if item.hasTime { units.formUnion([.hour, .minute]) }
-        var due = gregorian.dateComponents(units, from: item.startDate)
-        due.calendar = gregorian
-        if item.hasTime { due.timeZone = .current }
-        rem.dueDateComponents = due
-        if updateRecurrence {
-            let rule = Self.makeRecurrenceRule(frequency: item.repeatFrequency, endDate: item.repeatEndDate)
-            rem.recurrenceRules = rule.map { [$0] }
+        if updateDates {
+            var gregorian = Calendar(identifier: .gregorian)
+            gregorian.timeZone = .current
+            var units: Set<Calendar.Component> = [.year, .month, .day]
+            if item.hasTime { units.formUnion([.hour, .minute]) }
+            var due = gregorian.dateComponents(units, from: item.startDate)
+            due.calendar = gregorian
+            if item.hasTime { due.timeZone = .current }
+            rem.dueDateComponents = due
+            if updateRecurrence {
+                let rule = Self.makeRecurrenceRule(frequency: item.repeatFrequency, endDate: item.repeatEndDate)
+                rem.recurrenceRules = rule.map { [$0] }
+            }
+            rem.startDateComponents = rem.hasRecurrenceRules ? due : nil
         }
-        rem.startDateComponents = rem.hasRecurrenceRules ? due : nil
         if let minutes = item.alertMinutesBefore {
             rem.alarms = [EKAlarm(absoluteDate: item.startDate.addingTimeInterval(TimeInterval(-minutes * 60)))]
         }
@@ -646,7 +917,6 @@ final class MobileEventStore: ObservableObject {
             return candidates.first { $0.title == ref.title }
         }
         return candidates.first { Self.identifier(of: $0) == ref.id && $0.startDate == ref.start }
-            ?? store.event(withIdentifier: ref.id)
     }
 
     private func resolveReminder(_ ref: MobileItemRef) -> EKReminder? {

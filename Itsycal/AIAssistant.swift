@@ -75,13 +75,30 @@ public struct AIConfig: Equatable, Sendable {
 
 public protocol AIKeychainStoring {
     func readKey(account: String) -> String
-    func writeKey(_ value: String, account: String)
+    func writeKey(_ value: String, account: String) throws
 }
 
 public struct SystemAIKeychainStore: AIKeychainStoring {
     private let service = "com.wutongyuonce.Itsycal.AI"
 
-    public init() {}
+    private let updateItem: (CFDictionary, CFDictionary) -> OSStatus
+    private let addItem: (CFDictionary) -> OSStatus
+    private let deleteItem: (CFDictionary) -> OSStatus
+
+    public init() {
+        self.init(updateItem: SecItemUpdate, addItem: { SecItemAdd($0, nil) }, deleteItem: SecItemDelete)
+    }
+
+    // Exercise Security failure paths without touching the real Keychain.
+    init(
+        updateItem: @escaping (CFDictionary, CFDictionary) -> OSStatus,
+        addItem: @escaping (CFDictionary) -> OSStatus,
+        deleteItem: @escaping (CFDictionary) -> OSStatus
+    ) {
+        self.updateItem = updateItem
+        self.addItem = addItem
+        self.deleteItem = deleteItem
+    }
 
     public func readKey(account: String) -> String {
         let query: [String: Any] = [
@@ -101,19 +118,34 @@ public struct SystemAIKeychainStore: AIKeychainStoring {
         return text
     }
 
-    public func writeKey(_ value: String, account: String) {
+    public func writeKey(_ value: String, account: String) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
         ]
-        SecItemDelete(query as CFDictionary)
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
-        var addQuery = query
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(addQuery as CFDictionary, nil)
+        let status: OSStatus
+        if trimmed.isEmpty {
+            let deleted = deleteItem(query as CFDictionary)
+            status = deleted == errSecItemNotFound ? errSecSuccess : deleted
+        } else {
+            let data = Data(trimmed.utf8)
+            let updated = updateItem(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+            if updated == errSecItemNotFound {
+                var addQuery = query
+                addQuery[kSecValueData as String] = data
+                addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+                status = addItem(addQuery as CFDictionary)
+            } else {
+                status = updated
+            }
+        }
+        guard status == errSecSuccess else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: SecCopyErrorMessageString(status, nil) as String? ?? "Keychain error \(status)",
+            ])
+        }
     }
 }
 
@@ -143,12 +175,12 @@ public final class AIConfigStore {
         return AIConfig(protocolKind: kind, baseURL: baseURL, model: model, apiKey: apiKey, customInstructions: instructions)
     }
 
-    public func save(_ config: AIConfig) {
+    public func save(_ config: AIConfig) throws {
+        try keychain.writeKey(config.apiKey, account: "default")
         defaults.set(config.protocolKind.rawValue, forKey: kProtocol)
         defaults.set(config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: kBaseURL)
         defaults.set(config.model.trimmingCharacters(in: .whitespacesAndNewlines), forKey: kModel)
         defaults.set(config.customInstructions, forKey: kCustomInstructions)
-        keychain.writeKey(config.apiKey, account: "default")
     }
 }
 
@@ -392,6 +424,8 @@ public struct AICodeModeResult: Equatable, Sendable {
     public let items: [AIProposedItem]
 }
 
+public typealias AIRoundExecutor = (String, AIConfig, [AIChatMessage], AICodeModeHostContext) async throws -> AICodeModeResult
+
 public enum AICodeModeError: LocalizedError, Equatable {
     case notConfigured
     case invalidEndpoint(String)
@@ -420,7 +454,45 @@ public enum AICodeModeError: LocalizedError, Equatable {
 public enum AICodeModeRunner {
     public static let maxProposedItems = 50
 
+    fileprivate static func draftFields(_ items: [AIProposedItem], timeZone: TimeZone) -> [[String: Any]] {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX"
+        let day = DateFormatter()
+        day.locale = formatter.locale
+        day.calendar = formatter.calendar
+        day.timeZone = timeZone
+        day.dateFormat = "yyyy-MM-dd"
+        return items.map { item in
+            var fields: [String: Any] = [
+                "operation": item.operation.rawValue,
+                "kind": item.kind.rawValue,
+                "targetId": item.targetIdentifier ?? "",
+                "span": item.deleteFutureOccurrences ? "future" : "this",
+                "selected": item.selected,
+                "title": item.title,
+                "start": (item.isAllDay ? day : formatter).string(from: item.startDate),
+                "end": (item.isAllDay ? day : formatter).string(from: item.endDate),
+                "isAllDay": item.isAllDay,
+                "hasTime": item.hasTime,
+                "calendarId": item.calendarID,
+                "calendar": item.calendarTitle,
+                "location": item.location ?? "",
+                "url": item.urlString ?? "",
+                "notes": item.notes ?? "",
+                "repeat": item.repeatFrequency.rawValue,
+                "priority": item.priority,
+            ]
+            if let end = item.repeatEndDate { fields["repeatEnd"] = formatter.string(from: end) }
+            if let alert = item.alertMinutesBefore { fields["alertMinutes"] = alert }
+            return fields
+        }
+    }
+
     public static func run(script: String, host: AICodeModeHostContext) throws -> AICodeModeResult {
+        try Task.checkCancellation()
         let trimmed = script.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw AICodeModeError.emptyScript }
 
@@ -463,31 +535,54 @@ public enum AICodeModeRunner {
         let isoWithFractional = ISO8601DateFormatter()
         isoWithFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 
-        func parseDate(_ raw: Any?, defaultHour: Int = 9) -> (date: Date, hasExplicitTime: Bool)? {
+        let validationISO = DateFormatter()
+        validationISO.locale = localISO.locale
+        validationISO.calendar = calFormat
+        validationISO.timeZone = TimeZone(secondsFromGMT: 0)
+        validationISO.dateFormat = localISO.dateFormat
+
+        func parseDate(_ raw: Any?) -> (date: Date, hasExplicitTime: Bool)? {
             guard let text = (raw as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
                 return nil
             }
-            if text.count == 10, let d = dayOnlyISO.date(from: text) {
-                return (d, false)
-            }
-            if let d = localISO.date(from: text) {
-                return (d, true)
-            }
-            if let d = shortTime.date(from: text) {
-                return (d, true)
-            }
-            if let d = isoWithOffset.date(from: text) {
-                return (d, true)
-            }
-            if let d = isoWithFractional.date(from: text) {
-                return (d, true)
-            }
-            // Fallback for "yyyy-MM-dd HH:mm" or "yyyy-MM-dd HH:mm:ss"
             let normalized = text.replacingOccurrences(of: " ", with: "T")
-            if let d = localISO.date(from: normalized) ?? shortTime.date(from: normalized) {
-                return (d, true)
+            for formatter in [dayOnlyISO, localISO, shortTime] {
+                if let date = formatter.date(from: normalized),
+                   date.timeIntervalSinceReferenceDate.isFinite,
+                   formatter.string(from: date) == normalized {
+                    return (date, formatter !== dayOnlyISO)
+                }
             }
-            return nil
+            let offsetPattern = #"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"#
+            guard normalized.range(of: offsetPattern, options: .regularExpression) != nil else { return nil }
+            // ISO8601DateFormatter also normalizes invalid civil dates, so validate before parsing offsets.
+            let civil = String(normalized.prefix(19))
+            guard let checked = validationISO.date(from: civil), validationISO.string(from: checked) == civil,
+                  let date = isoWithOffset.date(from: normalized) ?? isoWithFractional.date(from: normalized),
+                  date.timeIntervalSinceReferenceDate.isFinite else { return nil }
+            return (date, true)
+        }
+
+        func integer(_ raw: Any?) -> Int? {
+            guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite else { return nil }
+            return Int(exactly: number.doubleValue)
+        }
+
+        func validOptionalFields(_ dict: [String: Any]) -> Bool {
+            if let raw = dict["repeatEnd"] ?? dict["repeatEndDate"], parseDate(raw) == nil { return false }
+            if let raw = dict["alertMinutes"] {
+                guard let minutes = integer(raw), minutes >= -(Int.max / 60), minutes <= Int.max / 60 else { return false }
+            }
+            if let raw = dict["priority"] {
+                guard let priority = integer(raw), (0...9).contains(priority) else { return false }
+            }
+            if let raw = dict["durationMinutes"] {
+                guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      number.doubleValue.isFinite, number.doubleValue > 0,
+                      (number.doubleValue * 60).isFinite else { return false }
+            }
+            return true
         }
 
         func resolveEventCalendar(_ requested: String?) -> AICalendarDescriptor {
@@ -518,16 +613,27 @@ public enum AICodeModeRunner {
             return remCals.first ?? AICalendarDescriptor(id: "default-reminder", title: "提醒事项", source: "Local", allowsEvents: false, allowsReminders: true)
         }
 
-        var queriedPool: [AIExistingEventSnapshot] = host.existingEvents
+        var queriedPool: [AIExistingEventSnapshot] = []
+
+        func mergePool(_ items: [AIExistingEventSnapshot]) {
+            for item in items {
+                if !queriedPool.contains(where: {
+                    $0.kind == item.kind && $0.start == item.start &&
+                    ((!item.id.isEmpty && $0.id == item.id) ||
+                     (item.id.isEmpty && $0.id.isEmpty && $0.title == item.title))
+                }) {
+                    queriedPool.append(item)
+                }
+            }
+        }
+        mergePool(host.existingEvents)
 
         func fetchAndMergePool(start: Date, end: Date) -> [AIExistingEventSnapshot] {
+            guard start.timeIntervalSinceReferenceDate.isFinite,
+                  end.timeIntervalSinceReferenceDate.isFinite, start < end else { return [] }
             if let provider = host.queryRangeProvider {
                 let fetched = provider(start, end)
-                for item in fetched {
-                    if !queriedPool.contains(where: { (!$0.id.isEmpty && $0.id == item.id && $0.start == item.start) || ($0.title == item.title && $0.start == item.start && $0.kind == item.kind) }) {
-                        queriedPool.append(item)
-                    }
-                }
+                mergePool(fetched)
                 return fetched
             }
             return host.existingEvents.filter { ev in
@@ -579,15 +685,20 @@ public enum AICodeModeRunner {
         }
 
         let queryEventsBlock: @convention(block) (JSValue?, JSValue?) -> NSArray = { startVal, endVal in
-            let startDate = parseDate(startVal?.toString())?.date ?? calFormat.startOfDay(for: host.now)
-            let endDate = parseDate(endVal?.toString())?.date ?? calFormat.date(byAdding: .day, value: 14, to: startDate)!
+            let startText = startVal?.isUndefined == false ? startVal?.toString() : nil
+            let endText = endVal?.isUndefined == false ? endVal?.toString() : nil
+            if let startText, parseDate(startText) == nil { return [] }
+            if let endText, parseDate(endText) == nil { return [] }
+            let startDate = parseDate(startText)?.date ?? calFormat.startOfDay(for: host.now)
+            let endDate = parseDate(endText)?.date ?? calFormat.date(byAdding: .day, value: 14, to: startDate)!
             let matches = fetchAndMergePool(start: startDate, end: endDate).map { ev -> [String: Any] in
                 [
                     "id": ev.id,
                     "title": ev.title,
-                    "start": ev.isAllDay ? dayOnlyISO.string(from: ev.start) : localISO.string(from: ev.start),
-                    "end": ev.isAllDay ? dayOnlyISO.string(from: ev.end) : localISO.string(from: ev.end),
+                    "start": ev.isAllDay ? dayOnlyISO.string(from: ev.start) : isoWithFractional.string(from: ev.start),
+                    "end": ev.isAllDay ? dayOnlyISO.string(from: ev.end) : isoWithFractional.string(from: ev.end),
                     "isAllDay": ev.isAllDay,
+                    "calendarId": ev.calendarID,
                     "calendar": ev.calendarTitle,
                     "kind": ev.kind.rawValue,
                 ]
@@ -596,24 +707,7 @@ public enum AICodeModeRunner {
         }
 
         let getDraftsBlock: @convention(block) () -> NSArray = {
-            let list = host.currentDrafts.map { item -> [String: Any] in
-                [
-                    "operation": item.operation.rawValue,
-                    "kind": item.kind.rawValue,
-                    "targetId": item.targetIdentifier ?? "",
-                    "title": item.title,
-                    "start": item.isAllDay ? dayOnlyISO.string(from: item.startDate) : localISO.string(from: item.startDate),
-                    "end": item.isAllDay ? dayOnlyISO.string(from: item.endDate) : localISO.string(from: item.endDate),
-                    "isAllDay": item.isAllDay,
-                    "hasTime": item.hasTime,
-                    "calendar": item.calendarTitle,
-                    "location": item.location ?? "",
-                    "url": item.urlString ?? "",
-                    "notes": item.notes ?? "",
-                    "repeat": item.repeatFrequency.rawValue,
-                ]
-            }
-            return list as NSArray
+            Self.draftFields(host.currentDrafts, timeZone: host.timeZone) as NSArray
         }
 
         let proposeEventBlock: @convention(block) (JSValue?) -> Bool = { rawVal in
@@ -622,7 +716,7 @@ public enum AICodeModeRunner {
                 return false
             }
             let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !title.isEmpty else { return false }
+            guard !title.isEmpty, validOptionalFields(dict) else { return false }
 
             guard let parsedStart = parseDate(dict["start"] ?? dict["startDate"]) else {
                 return false
@@ -631,15 +725,19 @@ public enum AICodeModeRunner {
             let isAllDay = explicitAllDay ?? (!parsedStart.hasExplicitTime)
             let startDate = isAllDay ? calFormat.startOfDay(for: parsedStart.date) : parsedStart.date
 
+            let rawEnd = dict["end"] ?? dict["endDate"]
+            if let rawEnd, parseDate(rawEnd) == nil { return false }
             let endDate: Date
-            if let parsedEnd = parseDate(dict["end"] ?? dict["endDate"]) {
+            if let parsedEnd = parseDate(rawEnd) {
                 let candidate = isAllDay ? calFormat.startOfDay(for: parsedEnd.date) : parsedEnd.date
-                endDate = candidate >= startDate ? candidate : startDate.addingTimeInterval(isAllDay ? 0 : 3600)
-            } else if let durationMinutes = (dict["durationMinutes"] as? NSNumber)?.doubleValue, durationMinutes > 0 {
+                guard candidate >= startDate else { return false }
+                endDate = candidate
+            } else if let durationMinutes = (dict["durationMinutes"] as? NSNumber)?.doubleValue {
                 endDate = isAllDay ? startDate : startDate.addingTimeInterval(durationMinutes * 60)
             } else {
                 endDate = isAllDay ? startDate : startDate.addingTimeInterval(3600)
             }
+            guard startDate.timeIntervalSinceReferenceDate.isFinite, endDate.timeIntervalSinceReferenceDate.isFinite else { return false }
 
             let calDesc = resolveEventCalendar((dict["calendarId"] as? String) ?? (dict["calendar"] as? String))
             let location = (dict["location"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -653,7 +751,7 @@ public enum AICodeModeRunner {
             let item = AIProposedItem(
                 operation: .create,
                 kind: .event,
-                selected: true,
+                selected: (dict["selected"] as? Bool) ?? true,
                 title: title,
                 startDate: startDate,
                 endDate: endDate,
@@ -681,15 +779,18 @@ public enum AICodeModeRunner {
                 return false
             }
             let title = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !title.isEmpty else { return false }
+            guard !title.isEmpty, validOptionalFields(dict) else { return false }
 
-            let parsedDue = parseDate(dict["due"] ?? dict["dueDate"] ?? dict["start"])
+            let rawDue = dict["due"] ?? dict["dueDate"] ?? dict["start"]
+            let parsedDue = parseDate(rawDue)
+            if rawDue != nil && parsedDue == nil { return false }
             let explicitHasTime = dict["hasTime"] as? Bool
             let hasTime = explicitHasTime ?? (parsedDue?.hasExplicitTime ?? false)
             let baseDue = parsedDue?.date ?? calFormat.startOfDay(for: host.selectedDate)
             let dueDate = hasTime ? baseDue : calFormat.startOfDay(for: baseDue)
 
-            let calDesc = resolveReminderCalendar((dict["listId"] as? String) ?? (dict["list"] as? String) ?? (dict["calendar"] as? String))
+            guard dueDate.timeIntervalSinceReferenceDate.isFinite else { return false }
+            let calDesc = resolveReminderCalendar((dict["listId"] as? String) ?? (dict["calendarId"] as? String) ?? (dict["list"] as? String) ?? (dict["calendar"] as? String))
             let urlString = (dict["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let notes = (dict["notes"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let repeatRaw = ((dict["repeat"] as? String) ?? "none").lowercased()
@@ -701,7 +802,7 @@ public enum AICodeModeRunner {
             let item = AIProposedItem(
                 operation: .create,
                 kind: .reminder,
-                selected: true,
+                selected: (dict["selected"] as? Bool) ?? true,
                 title: title,
                 startDate: dueDate,
                 endDate: dueDate,
@@ -728,42 +829,45 @@ public enum AICodeModeRunner {
                   let dict = rawVal?.toDictionary() as? [String: Any] else {
                 return false
             }
-            let rawID = (dict["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawIDValue = dict["id"] ?? dict["targetId"] ?? dict["targetIdentifier"]
+            if let rawIDValue, !(rawIDValue is String) { return false }
+            let rawID = (rawIDValue as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawTitle = (dict["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let parsedStart = parseDate(dict["start"] ?? dict["startDate"] ?? dict["due"])
+            let rawStart = dict["start"] ?? dict["startDate"] ?? dict["due"]
+            let parsedStart = parseDate(rawStart)
+            if rawStart != nil && parsedStart == nil { return false }
             let spanStr = ((dict["span"] as? String) ?? "this").lowercased()
             let deleteFuture = spanStr == "future" || spanStr == "all"
 
             let rawKind = ((dict["kind"] as? String) ?? "").lowercased()
-            let wantKind: AIProposedKind? = rawKind == "reminder" ? .reminder : (rawKind == "event" ? .event : nil)
+            let wantKind = AIProposedKind(rawValue: rawKind)
+            if !rawKind.isEmpty && rawKind != "delete" && wantKind == nil { return false }
+            let calendarID = dict["calendarId"] as? String
 
-            var matched: AIExistingEventSnapshot?
             if let targetDate = parsedStart?.date {
                 let dayStart = calFormat.startOfDay(for: targetDate)
                 let dayEnd = calFormat.date(byAdding: .day, value: 2, to: dayStart) ?? dayStart.addingTimeInterval(86400)
                 _ = fetchAndMergePool(start: dayStart, end: dayEnd)
             }
-            if let rawID, !rawID.isEmpty {
-                matched = queriedPool.first(where: { $0.id == rawID })
-            }
-            if matched == nil, let rawTitle, !rawTitle.isEmpty {
-                let candidates = queriedPool.filter {
-                    (wantKind == nil || $0.kind == wantKind) &&
-                    ($0.title.caseInsensitiveCompare(rawTitle) == .orderedSame ||
-                     $0.title.localizedCaseInsensitiveContains(rawTitle))
+            let candidates = queriedPool.filter { item in
+                guard wantKind == nil || item.kind == wantKind,
+                      calendarID == nil || item.calendarID == calendarID else { return false }
+                if let parsedStart {
+                    let matchesDate = parsedStart.hasExplicitTime
+                        ? item.start == parsedStart.date
+                        : calFormat.isDate(item.start, inSameDayAs: parsedStart.date)
+                    guard matchesDate else { return false }
                 }
-                if let targetDate = parsedStart?.date {
-                    matched = candidates.first(where: { calFormat.isDate($0.start, inSameDayAs: targetDate) }) ?? candidates.first
-                } else {
-                    matched = candidates.first
-                }
+                if let rawID, !rawID.isEmpty { return item.id == rawID }
+                guard let rawTitle, !rawTitle.isEmpty else { return false }
+                return item.title.caseInsensitiveCompare(rawTitle) == .orderedSame || item.title.localizedCaseInsensitiveContains(rawTitle)
             }
-            guard let target = matched else { return false }
+            guard candidates.count == 1, let target = candidates.first else { return false }
 
             let item = AIProposedItem(
                 operation: .delete,
                 kind: target.kind,
-                selected: true,
+                selected: (dict["selected"] as? Bool) ?? true,
                 targetIdentifier: target.id,
                 deleteFutureOccurrences: deleteFuture,
                 title: target.title,
@@ -861,8 +965,11 @@ public enum AICodeModeRunner {
             reply: (msg) => __itsycalSetReply(msg)
         };
         """
+        try Task.checkCancellation()
         jsContext.evaluateScript(prelude)
+        try Task.checkCancellation()
         let evalResult = jsContext.evaluateScript(trimmed)
+        try Task.checkCancellation()
 
         if let err = capturedException {
             throw AICodeModeError.scriptException(err)
@@ -977,6 +1084,20 @@ public struct AISessionArchive: Codable, Equatable, Sendable {
     }
 }
 
+public enum AISessionStoreError: LocalizedError, Equatable {
+    case sessionNotFound(String)
+    case storageUnavailable
+
+    public var errorDescription: String? {
+        switch self {
+        case .sessionNotFound:
+            return "对话已被清理或移除，请新建或重新选择对话。"
+        case .storageUnavailable:
+            return "无法访问 AI 会话存储位置。"
+        }
+    }
+}
+
 public enum AISessionStore {
     public static let maxSessions = 20
     public static let maxMessagesPerSession = 60
@@ -989,47 +1110,50 @@ public enum AISessionStore {
         }
         let bundleID = Bundle.main.bundleIdentifier ?? "com.wutongyuonce.Itsycal"
         let dir = appSupport.appendingPathComponent(bundleID, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("ai-session.json", isDirectory: false)
     }
 
+    private static func normalized(_ archive: AISessionArchive) -> AISessionArchive {
+        var result = archive
+        result.sessions = Array(result.sessions.prefix(maxSessions))
+        for idx in result.sessions.indices {
+            result.sessions[idx].history = Array(result.sessions[idx].history.suffix(maxMessagesPerSession))
+            result.sessions[idx].bubbles = Array(result.sessions[idx].bubbles.suffix(maxMessagesPerSession))
+        }
+        if !result.sessions.contains(where: { $0.id == result.activeSessionID }) {
+            result.activeSessionID = result.sessions.first?.id ?? ""
+        }
+        return result
+    }
+
     public static func loadArchive() -> AISessionArchive {
-        guard let url = sessionFileURL(),
-              let data = try? Data(contentsOf: url) else {
-            let initial = AISessionRecord()
-            return AISessionArchive(activeSessionID: initial.id, sessions: [initial])
-        }
-        if let archive = try? JSONDecoder().decode(AISessionArchive.self, from: data),
-           !archive.sessions.isEmpty {
-            let activeID = archive.sessions.contains(where: { $0.id == archive.activeSessionID })
-                ? archive.activeSessionID
-                : archive.sessions[0].id
-            return AISessionArchive(activeSessionID: activeID, sessions: archive.sessions)
-        }
-        // Migrate legacy single-session snapshot if present.
-        if let legacy = try? JSONDecoder().decode(AISessionSnapshot.self, from: data) {
+        guard let url = sessionFileURL() else { return AISessionArchive() }
+        do {
+            let data = try Data(contentsOf: url)
+            if let archive = try? JSONDecoder().decode(AISessionArchive.self, from: data) {
+                return normalized(archive)
+            }
+            // A stable ID lets explicit saves migrate the legacy file on the next user activity.
+            let legacy = try JSONDecoder().decode(AISessionSnapshot.self, from: data)
             let rec = AISessionRecord(
+                id: "legacy",
                 title: AISessionRecord.derivedTitle(from: legacy.bubbles, history: legacy.history),
-                updatedAt: Date(),
                 history: legacy.history,
                 bubbles: legacy.bubbles,
                 drafts: legacy.drafts
             )
-            return AISessionArchive(activeSessionID: rec.id, sessions: [rec])
+            return normalized(AISessionArchive(activeSessionID: rec.id, sessions: [rec]))
+        } catch {
+            // Missing, unreadable, or corrupt caches are deliberately treated as empty.
+            return AISessionArchive()
         }
-        let initial = AISessionRecord()
-        return AISessionArchive(activeSessionID: initial.id, sessions: [initial])
     }
 
-    public static func saveArchive(_ archive: AISessionArchive) {
-        guard let url = sessionFileURL() else { return }
-        var normalized = archive
-        if normalized.sessions.count > maxSessions {
-            normalized.sessions = Array(normalized.sessions.prefix(maxSessions))
-        }
-        if let data = try? JSONEncoder().encode(normalized) {
-            try? data.write(to: url, options: .atomic)
-        }
+    public static func saveArchive(_ archive: AISessionArchive) throws {
+        guard let url = sessionFileURL() else { throw AISessionStoreError.storageUnavailable }
+        let data = try JSONEncoder().encode(normalized(archive))
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
     }
 
     public static func load() -> AISessionSnapshot {
@@ -1040,27 +1164,31 @@ public enum AISessionStore {
         return AISessionSnapshot(history: rec.history, bubbles: rec.bubbles, drafts: rec.drafts)
     }
 
-    public static func save(_ snapshot: AISessionSnapshot) {
+    public static func save(_ snapshot: AISessionSnapshot, sessionID: String? = nil) throws {
         var archive = loadArchive()
-        let title = AISessionRecord.derivedTitle(from: snapshot.bubbles, history: snapshot.history)
-        if let idx = archive.sessions.firstIndex(where: { $0.id == archive.activeSessionID }) {
-            archive.sessions[idx].title = title
-            archive.sessions[idx].updatedAt = Date()
-            archive.sessions[idx].history = Array(snapshot.history.suffix(maxMessagesPerSession))
-            archive.sessions[idx].bubbles = Array(snapshot.bubbles.suffix(maxMessagesPerSession))
-            archive.sessions[idx].drafts = snapshot.drafts
+        let targetID: String
+        if let sessionID {
+            guard archive.sessions.contains(where: { $0.id == sessionID }) else {
+                throw AISessionStoreError.sessionNotFound(sessionID)
+            }
+            targetID = sessionID
+        } else if archive.sessions.contains(where: { $0.id == archive.activeSessionID }) {
+            targetID = archive.activeSessionID
         } else {
-            let rec = AISessionRecord(
-                title: title,
-                updatedAt: Date(),
-                history: Array(snapshot.history.suffix(maxMessagesPerSession)),
-                bubbles: Array(snapshot.bubbles.suffix(maxMessagesPerSession)),
-                drafts: snapshot.drafts
-            )
-            archive.sessions.insert(rec, at: 0)
-            archive.activeSessionID = rec.id
+            let fresh = AISessionRecord()
+            archive.sessions.insert(fresh, at: 0)
+            archive.activeSessionID = fresh.id
+            targetID = fresh.id
         }
-        saveArchive(archive)
+        guard let idx = archive.sessions.firstIndex(where: { $0.id == targetID }) else {
+            throw AISessionStoreError.sessionNotFound(targetID)
+        }
+        archive.sessions[idx].title = AISessionRecord.derivedTitle(from: snapshot.bubbles, history: snapshot.history)
+        archive.sessions[idx].updatedAt = Date()
+        archive.sessions[idx].history = snapshot.history
+        archive.sessions[idx].bubbles = snapshot.bubbles
+        archive.sessions[idx].drafts = snapshot.drafts
+        try saveArchive(archive)
     }
 
     public static func executionSummary(for items: [AIProposedItem]) -> String {
@@ -1070,7 +1198,7 @@ public enum AISessionStore {
     }
 
     @discardableResult
-    public static func startNewSession() -> AISessionArchive {
+    public static func startNewSession() throws -> AISessionArchive {
         var archive = loadArchive()
         if let current = archive.sessions.first(where: { $0.id == archive.activeSessionID }),
            current.history.isEmpty && current.bubbles.isEmpty && current.drafts.isEmpty {
@@ -1079,24 +1207,30 @@ public enum AISessionStore {
         let fresh = AISessionRecord()
         archive.sessions.insert(fresh, at: 0)
         archive.activeSessionID = fresh.id
-        saveArchive(archive)
+        archive = normalized(archive)
+        try saveArchive(archive)
         return archive
     }
 
     @discardableResult
-    public static func switchSession(to id: String) -> AISessionArchive {
+    public static func switchSession(to id: String) throws -> AISessionArchive {
         var archive = loadArchive()
-        guard archive.sessions.contains(where: { $0.id == id }) else { return archive }
+        guard archive.sessions.contains(where: { $0.id == id }) else {
+            throw AISessionStoreError.sessionNotFound(id)
+        }
         archive.activeSessionID = id
-        saveArchive(archive)
+        try saveArchive(archive)
         return archive
     }
 
-    public static func clearCache() {
-        if let url = sessionFileURL() {
-            try? FileManager.default.removeItem(at: url)
+    public static func clearCache(urlCache: URLCache = .shared) throws {
+        guard let url = sessionFileURL() else { throw AISessionStoreError.storageUnavailable }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch CocoaError.fileNoSuchFile {
+            // Clearing an already absent archive is successful and never creates one.
         }
-        URLCache.shared.removeAllCachedResponses()
+        urlCache.removeAllCachedResponses()
         NotificationCenter.default.post(name: Notification.Name("ItsycalAICacheDidClear"), object: nil)
     }
 
@@ -1145,15 +1279,13 @@ public enum AILLMClient {
 
         var draftsSection = ""
         if !host.currentDrafts.isEmpty {
-            let draftLines = host.currentDrafts.enumerated().map { idx, d in
-                let startStr = d.isAllDay ? dayOnly.string(from: d.startDate) : localISO.string(from: d.startDate)
-                let endStr = d.isAllDay ? dayOnly.string(from: d.endDate) : localISO.string(from: d.endDate)
-                return "\(idx + 1). [\(d.operation.rawValue):\(d.kind.rawValue)] id=\"\(d.targetIdentifier ?? "")\", title=\"\(d.title)\", start=\"\(startStr)\", end=\"\(endStr)\", isAllDay=\(d.isAllDay), hasTime=\(d.hasTime), calendar=\"\(d.calendarTitle)\", repeat=\"\(d.repeatFrequency.rawValue)\", location=\"\(d.location ?? "")\", url=\"\(d.urlString ?? "")\", notes=\"\(d.notes ?? "")\""
-            }.joined(separator: "\n")
+            let draftFields = AICodeModeRunner.draftFields(host.currentDrafts, timeZone: host.timeZone)
+            // The shared projection contains only JSON strings, integers, and booleans.
+            let draftJSON = String(decoding: try! JSONSerialization.data(withJSONObject: draftFields, options: [.sortedKeys]), as: UTF8.self)
             draftsSection = """
 
             Current pending drafts (when the user asks to modify/adjust/delete items, output a complete updated draft list using calendar.proposeEvent / calendar.proposeReminder / calendar.proposeDelete):
-            \(draftLines)
+            \(draftJSON)
             """
         }
 
@@ -1177,12 +1309,12 @@ public enum AILLMClient {
         - `calendar.getDrafts()` -> current staged drafts array
         - `calendar.listSessions()` -> `Array<{ id, title, updatedAt, messageCount, preview }>` (past & current AI sessions stored in cache)
         - `calendar.readSession(sessionIdOrTitle)` -> `{ id, title, updatedAt, messages: Array<{ role, content }> } | null` (inspect what the user asked or executed in an earlier session)
-        - `calendar.proposeEvent({ title, start, end, durationMinutes, isAllDay, calendar, location, url, notes, repeat, repeatEnd, alertMinutes })`
+        - `calendar.proposeEvent({ title, start, end, durationMinutes, isAllDay, calendarId, calendar, location, url, notes, repeat, repeatEnd, alertMinutes, selected })`
           - `start` / `end`: local ISO string `"YYYY-MM-DDTHH:mm:ss"` (or `"YYYY-MM-DD"` for all-day).
           - `repeat`: `"none" | "daily" | "weekly" | "biweekly" | "monthly" | "yearly"`.
-        - `calendar.proposeReminder({ title, due, hasTime, list, url, notes, repeat, repeatEnd, alertMinutes, priority })`
+        - `calendar.proposeReminder({ title, due, hasTime, calendarId, list, url, notes, repeat, repeatEnd, alertMinutes, priority, selected })`
           - `due`: `"YYYY-MM-DDTHH:mm:ss"` when `hasTime: true`, or `"YYYY-MM-DD"` when `hasTime: false`.
-        - `calendar.proposeDelete({ id, title, start, span })`
+        - `calendar.proposeDelete({ id, targetId, kind, title, start, calendarId, span, selected })`
           - Propose deleting an existing event or reminder (call `calendar.queryEvents(startISO, endISO)` to inspect items, or pass `id` or `title` + `start`). `span` can be `"this"` (default) or `"future"`.
         - `calendar.reply("short summary in user's language")`
 
@@ -1191,6 +1323,7 @@ public enum AILLMClient {
         2. Use loops or date arithmetic in JS when the user asks for multiple or batch events.
         3. Use `calendar.proposeReminder` for reminders/todos (提醒/待办), `calendar.proposeEvent` for calendar events (日程/会议/安排), and `calendar.proposeDelete` when the user asks to delete existing events or reminders.
         4. Always call `calendar.reply(...)` with a concise, friendly confirmation message in the user's language.
+        5. Preserve every unchanged draft field, including calendarId, selected, repeatEnd, alertMinutes, priority, targetId and span. Never reselect a deselected draft unless the user asks.
         """
     }
 
@@ -1201,14 +1334,29 @@ public enum AILLMClient {
     ) throws -> URLRequest {
         guard config.isConfigured else { throw AICodeModeError.notConfigured }
         let base = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        guard let baseComponents = URLComponents(string: base),
+              let scheme = baseComponents.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = baseComponents.host, !host.isEmpty else {
+            throw AICodeModeError.invalidEndpoint(config.baseURL)
+        }
+        let basePath = baseComponents.path.replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        func endpoint(appending suffix: String) throws -> URL {
+            var components = baseComponents
+            components.path = basePath.hasSuffix(suffix) ? basePath : basePath + suffix
+            if config.protocolKind == .gemini {
+                var query = components.queryItems ?? []
+                if !query.contains(where: { $0.name == "key" }) {
+                    query.append(URLQueryItem(name: "key", value: config.apiKey))
+                }
+                components.queryItems = query
+            }
+            guard let url = components.url else { throw AICodeModeError.invalidEndpoint(config.baseURL) }
+            return url
+        }
 
         switch config.protocolKind {
         case .openAICompatible:
-            let urlString = base.hasSuffix("/chat/completions") ? base : "\(base)/chat/completions"
-            guard let url = URL(string: urlString), url.scheme != nil, url.host != nil else {
-                throw AICodeModeError.invalidEndpoint(config.baseURL)
-            }
+            let url = try endpoint(appending: "/chat/completions")
             var req = URLRequest(url: url, timeoutInterval: 45)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1227,10 +1375,7 @@ public enum AILLMClient {
             return req
 
         case .anthropic:
-            let urlString = base.hasSuffix("/messages") ? base : "\(base)/messages"
-            guard let url = URL(string: urlString), url.scheme != nil, url.host != nil else {
-                throw AICodeModeError.invalidEndpoint(config.baseURL)
-            }
+            let url = try endpoint(appending: "/messages")
             var req = URLRequest(url: url, timeoutInterval: 45)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1249,24 +1394,15 @@ public enum AILLMClient {
             return req
 
         case .gemini:
-            let encodedModel = config.model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? config.model
-            let endpoint: String
-            if base.contains(":generateContent") {
-                endpoint = base
-            } else if base.hasSuffix("/models") {
-                endpoint = "\(base)/\(encodedModel):generateContent"
+            let suffix: String
+            if basePath.hasSuffix(":generateContent") {
+                suffix = ""
+            } else if basePath.hasSuffix("/models") {
+                suffix = "/\(config.model):generateContent"
             } else {
-                endpoint = "\(base)/models/\(encodedModel):generateContent"
+                suffix = "/models/\(config.model):generateContent"
             }
-            var components = URLComponents(string: endpoint)
-            var queryItems = components?.queryItems ?? []
-            if !queryItems.contains(where: { $0.name == "key" }) {
-                queryItems.append(URLQueryItem(name: "key", value: config.apiKey))
-            }
-            components?.queryItems = queryItems
-            guard let url = components?.url, url.scheme != nil, url.host != nil else {
-                throw AICodeModeError.invalidEndpoint(config.baseURL)
-            }
+            let url = try endpoint(appending: suffix)
             var req = URLRequest(url: url, timeoutInterval: 45)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -1340,24 +1476,29 @@ public enum AILLMClient {
         history: [AIChatMessage],
         hostContext: AICodeModeHostContext
     ) async throws -> AICodeModeResult {
+        try Task.checkCancellation()
         let sysPrompt = systemPrompt(host: hostContext, customInstructions: config.customInstructions)
         var msgs = history
         msgs.append(AIChatMessage(role: .user, content: userText))
 
         let firstRaw = try await sendRequest(config: config, systemPrompt: sysPrompt, messages: msgs)
+        try Task.checkCancellation()
         let firstScript = extractJSCode(from: firstRaw)
 
         do {
             return try AICodeModeRunner.run(script: firstScript, host: hostContext)
         } catch let firstErr as AICodeModeError {
             if case .scriptException(let jsError) = firstErr {
+                try Task.checkCancellation()
                 var retryMsgs = msgs
                 retryMsgs.append(AIChatMessage(role: .assistant, content: firstRaw))
                 retryMsgs.append(AIChatMessage(
                     role: .user,
                     content: "Your JavaScript threw a runtime error: \(jsError). Please fix the script and output ONLY the corrected ```javascript block."
                 ))
+                try Task.checkCancellation()
                 let retryRaw = try await sendRequest(config: config, systemPrompt: sysPrompt, messages: retryMsgs)
+                try Task.checkCancellation()
                 let retryScript = extractJSCode(from: retryRaw)
                 return try AICodeModeRunner.run(script: retryScript, host: hostContext)
             }
@@ -1370,8 +1511,11 @@ public enum AILLMClient {
         systemPrompt: String,
         messages: [AIChatMessage]
     ) async throws -> String {
+        try Task.checkCancellation()
         let request = try buildRequest(config: config, systemPrompt: systemPrompt, messages: messages)
+        try Task.checkCancellation()
         let (data, response) = try await URLSession.shared.data(for: request)
+        try Task.checkCancellation()
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             _ = try parseResponse(data: data, protocolKind: config.protocolKind)
             let bodyText = String(data: data, encoding: .utf8) ?? ""

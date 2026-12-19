@@ -7,3 +7,4 @@
 
 BOOL MOIsLoginItemEnabled(void);
 void MOEnableLoginItem(BOOL enable);
+BOOL MODisableLoginItem(NSError **error);

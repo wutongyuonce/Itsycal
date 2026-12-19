@@ -5,6 +5,7 @@ import SwiftUI
 struct MonthView: View {
     private let state: PeriodState
     private let calendar = WeekDates.calendar
+    private let layout = WidgetLayout(compact: false)
 
     /// `shown` is any date inside the month to display.
     init(date: Date, shown: Date, snapshot: WeekSnapshot?) {
@@ -17,12 +18,12 @@ struct MonthView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: layout.spacing) {
             PeriodHeader(state: state, compact: false, calendar: calendar)
             weekdayRow
             grid.periodOverlays(state, calendar: calendar)
         }
-        .padding(16)
+        .padding(layout.padding)
     }
 
     private var weekdayRow: some View {
@@ -34,6 +35,7 @@ struct MonthView: View {
                     .padding(.leading, 5)
             }
         }
+        .frame(height: WidgetLayout.weekdayHeight)
     }
 
     private var grid: some View {

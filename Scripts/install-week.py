@@ -26,8 +26,13 @@ def version(app: str) -> str:
 
 def stop(pattern: str, name: str) -> None:
     """Stop this user's processes whose command line matches pattern."""
-    pids = subprocess.run(['pgrep', '-U', str(os.getuid()), '-f', pattern],
-                          text=True, capture_output=True).stdout.split()
+    proc = subprocess.run(['pgrep', '-U', str(os.getuid()), '-f', pattern],
+                          text=True, capture_output=True)
+    if proc.returncode == 1:
+        return
+    if proc.returncode != 0:
+        fail(f'Cannot query {name} processes (pgrep exited {proc.returncode}): {proc.stderr.strip()}')
+    pids = proc.stdout.split()
     for pid in pids:
         try:
             os.kill(int(pid), signal.SIGTERM)
@@ -68,6 +73,9 @@ def main() -> None:
     parser.add_argument('--stage', required=True)
     parser.add_argument('--backup', required=True)
     args = parser.parse_args()
+    args.app = os.path.abspath(args.app)
+    args.stage = os.path.abspath(args.stage)
+    args.backup = os.path.abspath(args.backup)
 
     # INT/TERM/HUP are ignored (not deferred) for the whole run, so stopping,
     # swapping and rolling back are never interrupted halfway. SIGKILL can

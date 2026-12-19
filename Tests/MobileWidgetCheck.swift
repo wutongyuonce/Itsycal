@@ -46,12 +46,23 @@ enum MobileWidgetCheck {
         let last = snapshot.days[key(11, 18)]!.first { $0.title == "Overnight" }!
         assert(!last.startsHere && last.endsHere && !last.spansDay)
         assert(monday[0].allDay && monday[0].spansDay && snapshot.days[key(11, 17)]!.count == 1) // holiday ends at midnight
+        assert(night.dimmingDate == nil && middle.dimmingDate == nil)
+        assert(!last.isEndedOnDay(at: at(11, 18, 1)) && last.isEndedOnDay(at: at(11, 18, 2)))
+        assert(monday[0].dimmingDate == nil && monday[1].dimmingDate == nil, "All-day events and untimed reminders stay bright")
 
         // 4. Without access there is no data, only the reason.
         let denied = WidgetSnapshotBuilder.snapshot(items: items, interval: interval, weekStart: 1,
                                                     status: "permission", calendar: cal, generatedAt: at(11, 14, 12))
         assert(denied.days.isEmpty && denied.message(for: .week, containing: at(11, 16, 12), calendar: cal) != nil)
 
-        print("MobileWidget checks passed: snapshot interval, empty-day buckets, day order, multi-day flags and permission status")
+        let failed = WidgetSnapshotBuilder.snapshot(items: nil, interval: interval, weekStart: 1,
+                                                    status: "ready", calendar: cal, generatedAt: at(11, 14, 12))
+        let empty = WidgetSnapshotBuilder.snapshot(items: [], interval: interval, weekStart: 1,
+                                                   status: "ready", calendar: cal, generatedAt: at(11, 14, 12))
+        assert(failed.days.isEmpty && failed.message(for: .week, containing: at(11, 16, 12), calendar: cal) != nil,
+               "A failed reminder read must not present a complete but empty calendar")
+        assert(empty.days.count == 70 && empty.message(for: .week, containing: at(11, 16, 12), calendar: cal) == nil)
+
+        print("MobileWidget checks passed: snapshot interval, empty-day buckets, day order, multi-day dimming, permission and failed-read status")
     }
 }

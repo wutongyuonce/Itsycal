@@ -39,7 +39,7 @@ WEEK_APP_GROUP = 你的团队ID.com.你的名字.Itsycal
 - Mac：App 把已选日历的日程写入 App Group 中的 `week.json`，小组件只读这份快照，跟随 App 的日历勾选和一周起始日。
 - iPhone / iPad：为了让免费团队也能用，小组件自己读系统日历生成同格式的快照，所以**显示全部日历、一周起始日跟随系统**。付费账号也是同样的行为；若要让 iOS 小组件跟随 App 设置，需要给两个 iOS target 加上 App Group，并让 App 像 Mac 端一样发布快照（尚未实现）。
 
-**签名边界：** `CODE_SIGNING_ALLOWED=NO` 只能验证编译；原生小组件需要沙盒、App Group 和有效签名，未签名或 ad-hoc 构建无法正常注册。公开分发需要自己的 Developer ID 并 notarize。仓库不含更新器。
+**签名边界：** `CODE_SIGNING_ALLOWED=NO` 只能验证编译；Mac 小组件需要沙盒、App Group 和有效签名，未签名或 ad-hoc 构建无法正常注册；iOS 小组件不使用 App Group，需要包含扩展的有效设备签名。公开分发需要自己的 Developer ID 并 notarize。仓库不含更新器。
 
 若已创建证书但 `security find-identity -v -p codesigning` 仍为零，先查看签名日志。若日志指向中间证书缺失，可从 Apple 官方 `https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer` 导入 WWDR G3，无需修改系统信任设置。
 
@@ -117,12 +117,14 @@ swiftc ItsycalWidgets/WeekModel.swift ItsycalWidgets/WeekPreview.swift ItsycalWi
 
 ## 真机验收
 
-- 七列按设置的一周起始日排列；修改设置后自动刷新。过去的日期整列弱化，今天强调显示。
+- Mac 七列跟随 App 的一周起始日，iPhone/iPad 跟随系统；过去的日期弱化，今天强调显示。
+- 今天可见计时条目在结束/截止时刻变暗，全天项保持亮度；跨午夜后仍生效。检查周/月、各支持尺寸及浅/深色。
 - 周视图两种尺寸的顶栏和每日条数符合规格。
 - 月视图显示整月（含前后补齐的日期），放不下时显示剩余数量；点任一格打开当天。
 - 点 `›` 切到下周/下月、点 `‹` 回来，不打开主应用；到期后自动回来；同一小组件的多个实例同步切换，周和月互不影响。
 - 主应用翻到其他月份后，小组件仍显示本周。
-- 修改日历事件或已选日历后，等系统刷新即同步；主应用需要保持运行。
+- Mac 修改日历事件或已选日历后，等系统刷新即同步；主应用需要保持运行。iOS 小组件独立读全部日历，不跟随 App 的日历勾选。
 - 点击日期和溢出入口打开完整当天，包括 Itsycal 未运行时的冷启动；议程隐藏偏好不妨碍这个入口。
 - 休眠跨午夜、跨过一周起始日、改变时区时，日期与日程一致更新。
-- 撤销权限、不选日历、主应用退出导致快照过期时，显示相应状态。
+- 撤销权限、Mac 未选日历或快照过期、iOS 读取失败时，显示相应状态。
+- 耗电验收：在 iPhone/iPad 与 Mac 分别用 Instruments 对比相同日历和组件数量下的空闲、跨结束时刻及修改事件场景，记录查询、唤醒、CPU 和能耗；编译与合成渲染检查不代表设备能耗实测。

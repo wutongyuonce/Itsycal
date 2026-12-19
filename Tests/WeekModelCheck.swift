@@ -24,10 +24,15 @@ struct WeekModelCheck {
         assert(WeekDates.key(wednesdayStart[0], calendar: calendar) == "2026-10-21")
         assert(WeekDates.key(wednesdayStart[6], calendar: calendar) == "2026-10-27")
 
-        let dst = WeekDates.timelineDates(from: instant("2026-03-07T12:00:00-08:00"), calendar: calendar)
-        assert(dst.count == 15)
-        assert(calendar.component(.hour, from: dst[2]) == 0)
-        assert(dst[2].timeIntervalSince(dst[1]) == 23 * 3600, "DST must advance by a local day, not 24 hours")
+        let noon = instant("2026-03-07T12:00:00-08:00")
+        assert(WeekDates.timelineDates(from: noon, calendar: calendar).count == 1, "An hourly reload covers no midnight")
+        let springDay = calendar.startOfDay(for: instant("2026-03-08T00:30:00-08:00"))
+        let nextSpringMidnight = calendar.date(byAdding: .day, value: 1, to: springDay)!
+        assert(nextSpringMidnight.timeIntervalSince(springDay) == 23 * 3600, "DST must advance by a local day, not 24 hours")
+        let nearMidnight = instant("2026-10-25T23:30:00-07:00")
+        let rolled = WeekDates.timelineDates(from: nearMidnight, calendar: calendar)
+        assert(rolled.contains(calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: nearMidnight))!),
+               "A midnight inside the reload window still rolls the displayed day")
         assert(WeekDates.capacity(height: 148) == 4)
         assert(WeekDates.capacity(height: 1000) == 4, "Never show more than four events per day")
         assert(WeekDates.capacity(height: 30) == 0)
@@ -78,8 +83,8 @@ struct WeekModelCheck {
         assert(WidgetPeriod.week.isSame(nextSunday, as: navigation.shown(at: sunday), weekStart: 1, calendar: calendar))
         assert(navigation.shown(at: navigation.until) == navigation.until, "Expired navigation returns to the current period")
         let navigated = WeekDates.timelineDates(from: sunday, calendar: calendar, navigation: navigation)
-        assert(navigated.count == 16 && navigated.contains(navigation.until) && navigated == navigated.sorted())
-        assert(WeekDates.timelineDates(from: navigation.until, calendar: calendar, navigation: navigation).count == 15)
+        assert(navigated.count == 2 && navigated.contains(navigation.until) && navigated == navigated.sorted())
+        assert(WeekDates.timelineDates(from: navigation.until, calendar: calendar, navigation: navigation).count == 1)
         // A click just before the week starts keeps that absolute week, which then is the current week.
         let lateSunday = instant("2026-10-25T23:55:00-07:00")
         let earlyMonday = instant("2026-10-26T00:05:00-07:00")
@@ -123,18 +128,66 @@ struct WeekModelCheck {
         let endedMorning = WeekEvent(id: "m", title: "Morning", start: instant("2026-10-25T09:00:00-07:00").timeIntervalSince1970,
                                      end: instant("2026-10-25T10:00:00-07:00").timeIntervalSince1970, allDay: false, spansDay: false,
                                      startsHere: true, endsHere: false, continues: false, color: [1, 0, 0])
-        let afternoonEnd = instant("2026-10-25T15:00:00-07:00")
-        let upcomingAfternoon = WeekEvent(id: "a", title: "Afternoon", start: instant("2026-10-25T14:00:00-07:00").timeIntervalSince1970,
+        let afternoonEnd = instant("2026-10-25T12:30:00-07:00")
+        let upcomingAfternoon = WeekEvent(id: "a", title: "Afternoon", start: instant("2026-10-25T12:10:00-07:00").timeIntervalSince1970,
                                           end: afternoonEnd.timeIntervalSince1970, allDay: false, spansDay: false,
                                           startsHere: true, endsHere: false, continues: false, color: [0, 1, 0])
         assert(endedMorning.isEndedOnDay(at: todayNoon) && !upcomingAfternoon.isEndedOnDay(at: todayNoon))
         assert(upcomingAfternoon.isEndedOnDay(at: afternoonEnd))
-        var snapWithToday = good
+        let tomorrowEnd = instant("2026-10-26T10:00:00-07:00")
+        let tomorrow = WeekEvent(id: "tomorrow", title: "Tomorrow", start: instant("2026-10-26T09:00:00-07:00").timeIntervalSince1970,
+                                 end: tomorrowEnd.timeIntervalSince1970, allDay: false, spansDay: false,
+                                 startsHere: true, endsHere: false, continues: false, color: [0, 0, 1])
         var daysWithToday = good.days
         daysWithToday["2026-10-25"] = [endedMorning, upcomingAfternoon]
-        snapWithToday = WeekSnapshot(version: 2, generatedAt: good.generatedAt, timeZone: good.timeZone, start: good.start, end: good.end, status: "ready", weekStart: 1, days: daysWithToday)
-        let timelineWithEvents = WeekDates.timelineDates(from: todayNoon, calendar: calendar, snapshot: snapWithToday)
-        assert(timelineWithEvents.contains(afternoonEnd), "Timeline must include today's upcoming event end time so it dims on time")
+        daysWithToday["2026-10-26"] = [tomorrow]
+        let snapWithToday = WeekSnapshot(version: 2, generatedAt: good.generatedAt, timeZone: good.timeZone, start: good.start, end: good.end, status: "ready", weekStart: 1, days: daysWithToday)
+        // The archive limit is per rendered timeline, and WidgetKit asks for one
+        // timeline per family. Every supported size must stay inside the window.
+        let sizes: [(WidgetPeriod, Bool, Double)] = [
+            (.week, true, 164),   // Mac/iOS medium
+            (.week, false, 344),  // Mac/iPad extra large
+            (.month, false, 344)  // Mac/iPad extra large; iOS large uses the same window
+        ]
+        for (period, compact, height) in sizes {
+            let dates = WeekDates.timelineDates(from: todayNoon, calendar: calendar, snapshot: snapWithToday,
+                                                period: period, compact: compact, widgetHeight: height)
+            assert(dates.allSatisfy { $0.timeIntervalSince(todayNoon) <= WeekDates.reloadInterval },
+                   "No size may pre-render past the reload")
+            assert(dates.contains(afternoonEnd), "An end inside the window still dims on every size")
+            assert(!dates.contains(tomorrowEnd), "Ends after the next reload are not pre-rendered")
+        }
+
+        // Overflow rows cannot change the widget's pixels, so they must not
+        // spend timeline entries. Keep snapshot contents/counts intact.
+        let allDay = WeekEvent(id: "all-day", title: "All day", start: todayNoon.timeIntervalSince1970,
+                               end: afternoonEnd.timeIntervalSince1970, allDay: true, spansDay: true,
+                               startsHere: true, endsHere: false, continues: false, color: [])
+        let timedRows = (1...5).map { offset in
+            WeekEvent(id: "row-\(offset)", title: "Row \(offset)", start: todayNoon.timeIntervalSince1970,
+                      end: todayNoon.addingTimeInterval(Double(offset) * 60).timeIntervalSince1970,
+                      allDay: false, spansDay: false, startsHere: true, endsHere: false, continues: false, color: [])
+        }
+        func timeline(_ events: [WeekEvent], period: WidgetPeriod, compact: Bool = false, height: Double = 344,
+                      navigation: PeriodNavigation? = nil) -> [Date] {
+            let snapshot = WeekSnapshot(version: 2, generatedAt: good.generatedAt, timeZone: good.timeZone,
+                                        start: good.start, end: good.end, status: "ready", weekStart: 1,
+                                        days: ["2026-10-25": events])
+            return WeekDates.timelineDates(from: todayNoon, calendar: calendar, navigation: navigation, snapshot: snapshot,
+                                           period: period, compact: compact, widgetHeight: height)
+        }
+        let layouts: [(WidgetPeriod, Bool, Double, Int)] = [(.week, true, 164, 3), (.week, false, 344, 4), (.month, false, 344, 3)]
+        for (period, compact, height, count) in layouts {
+            let visible = timeline(timedRows, period: period, compact: compact, height: height)
+            assert(visible.count == 1 + count, "Schedule only rows that fit, using the same geometry as rendering")
+            assert(visible.contains(Date(timeIntervalSince1970: timedRows[count - 1].end)))
+            assert(!visible.contains(Date(timeIntervalSince1970: timedRows[count].end)))
+            let hidden = timeline(Array(repeating: allDay, count: 4) + timedRows, period: period, compact: compact, height: height)
+            assert(hidden.count == 1, "All-day rows hiding timed overflow need no end-time renders")
+        }
+        let nextWeekTimeline = timeline(timedRows, period: .week, navigation: navigation)
+        assert(nextWeekTimeline.count == 2 && nextWeekTimeline.contains(navigation.until),
+               "Ends while another week is shown need no render; returning to this week updates dimming")
 
         print("WeekModel checks passed: week start, year boundary, DST, capacity, links, coverage, timezone, month grid, next-period view, past-event dimming and snapshot format")
     }

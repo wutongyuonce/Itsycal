@@ -74,6 +74,78 @@ static ReminderMaker ReminderMakerForReminder(EKReminder *reminder); // see belo
 static EventRestorer EventRestorerForEvent(EKEvent *event); // see below
 static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder); // see below
 
+static id StateValue(id value)
+{
+    return value ? [value copy] : NSNull.null;
+}
+
+static NSArray *StructuredLocationValues(EKStructuredLocation *location)
+{
+    if (!location) return @[];
+    CLLocation *geo = location.geoLocation;
+    NSArray *coordinates = geo ? @[@(geo.coordinate.latitude), @(geo.coordinate.longitude)] : @[];
+    return @[location.title ?: @"", @(location.radius), coordinates];
+}
+
+static NSCountedSet *RecurrenceValues(NSArray<EKRecurrenceRule *> *rules)
+{
+    NSMutableArray *values = [NSMutableArray new];
+    for (EKRecurrenceRule *rule in rules) {
+        NSMutableArray *weekdays = [NSMutableArray new];
+        for (EKRecurrenceDayOfWeek *day in rule.daysOfTheWeek) {
+            [weekdays addObject:@[@(day.dayOfTheWeek), @(day.weekNumber)]];
+        }
+        [values addObject:@[rule.calendarIdentifier ?: @"", @(rule.frequency), @(rule.interval), @(rule.firstDayOfTheWeek),
+            weekdays, rule.daysOfTheMonth ?: @[], rule.monthsOfTheYear ?: @[], rule.weeksOfTheYear ?: @[],
+            rule.daysOfTheYear ?: @[], rule.setPositions ?: @[], StateValue(rule.recurrenceEnd.endDate),
+            @(rule.recurrenceEnd.occurrenceCount)]];
+    }
+    return [NSCountedSet setWithArray:values];
+}
+
+static NSCountedSet *AlarmValues(NSArray<EKAlarm *> *alarms)
+{
+    NSMutableArray *values = [NSMutableArray new];
+    for (EKAlarm *alarm in alarms) {
+        [values addObject:@[StateValue(alarm.absoluteDate), @(alarm.absoluteDate ? 0 : alarm.relativeOffset),
+            StructuredLocationValues(alarm.structuredLocation), @(alarm.proximity), @(alarm.type),
+            alarm.emailAddress ?: @"", alarm.soundName ?: @""]];
+    }
+    return [NSCountedSet setWithArray:values];
+}
+
+static NSArray<EKAlarm *> *CopyAlarms(NSArray<EKAlarm *> *alarms)
+{
+    NSMutableArray *copies = [NSMutableArray new];
+    for (EKAlarm *alarm in alarms) {
+        EKAlarm *copy = [alarm copy];
+        // EKAlarm's copy currently copies the trigger but omits these public fields.
+        copy.structuredLocation = [alarm.structuredLocation copy];
+        copy.proximity = alarm.proximity;
+        if (alarm.emailAddress) copy.emailAddress = alarm.emailAddress;
+        else if (alarm.soundName) copy.soundName = alarm.soundName;
+        [copies addObject:copy];
+    }
+    return copies;
+}
+
+// One value representation for meaningful edits and external-change guards.
+// This describes the owned fields of this occurrence, not an entire series.
+static NSArray *OwnedStateForItem(EKCalendarItem *item)
+{
+    NSArray *common = @[item.title ?: @"", item.calendar.calendarIdentifier ?: @"", item.location ?: @"",
+        item.URL.absoluteString ?: @"", item.notes ?: @"", StateValue(item.timeZone),
+        RecurrenceValues(item.recurrenceRules), AlarmValues(item.alarms)];
+    if ([item isKindOfClass:EKEvent.class]) {
+        EKEvent *event = (EKEvent *)item;
+        return @[common, @(event.isAllDay), StateValue(event.startDate), StateValue(event.endDate),
+            StructuredLocationValues(event.structuredLocation), @(event.availability)];
+    }
+    EKReminder *reminder = (EKReminder *)item;
+    return @[common, StateValue(reminder.dueDateComponents), StateValue(reminder.startDateComponents),
+        @(reminder.priority), @(reminder.isCompleted), StateValue(reminder.completionDate)];
+}
+
 @implementation EventCenter {                      // Accessed on:
     EKEventStore         *_store;
     NSCalendar           *_cal; // user's calendar; see _nsCal in ViewController.m
@@ -184,6 +256,31 @@ static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder); // se
     return [EKReminder reminderWithEventStore:_store];
 }
 
++ (NSDateComponents *)reminderDateComponentsForDate:(NSDate *)date hasTime:(BOOL)hasTime {
+    if (!date) return nil;
+    NSCalendar *gregorian = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+    gregorian.timeZone = [NSTimeZone localTimeZone];
+    NSCalendarUnit units = NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay;
+    if (hasTime) units |= NSCalendarUnitHour | NSCalendarUnitMinute;
+    NSDateComponents *components = [gregorian components:units fromDate:date];
+    components.calendar = gregorian;
+    if (hasTime) components.timeZone = gregorian.timeZone;
+    return components;
+}
+
+- (BOOL)hasWritableCalendarForEntityType:(EKEntityType)entityType {
+    EKEntityMask mask = (entityType == EKEntityTypeReminder) ? EKEntityMaskReminder : EKEntityMaskEvent;
+    for (id obj in [self sourcesAndCalendars]) {
+        if ([obj isKindOfClass:[CalendarInfo class]]) {
+            EKCalendar *calendar = ((CalendarInfo *)obj).calendar;
+            if (calendar.allowsContentModifications && (calendar.allowedEntityTypes & mask)) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
 - (BOOL)applyBatchChangesWithAddedEvents:(NSArray<EKEvent *> *)addedEvents
                           addedReminders:(NSArray<EKReminder *> *)addedReminders
                            deletedEvents:(NSArray<EKEvent *> *)deletedEvents
@@ -194,20 +291,16 @@ static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder); // se
     if (addedEvents.count == 0 && addedReminders.count == 0 && deletedEvents.count == 0 && deletedReminders.count == 0) {
         return YES;
     }
-    NSMutableArray<EventMaker> *addedEventMakers = [NSMutableArray new];
-    NSMutableArray<ReminderMaker> *addedReminderMakers = [NSMutableArray new];
     NSMutableArray<EventMaker> *deletedEventMakers = [NSMutableArray new];
     NSMutableArray<ReminderMaker> *deletedReminderMakers = [NSMutableArray new];
 
     for (EKEvent *event in addedEvents) {
-        [addedEventMakers addObject:EventMakerForEvent(event)];
         if (![_store saveEvent:event span:EKSpanThisEvent commit:NO error:error]) {
             [self _rollbackStoreAndRefetch];
             return NO;
         }
     }
     for (EKReminder *reminder in addedReminders) {
-        [addedReminderMakers addObject:ReminderMakerForReminder(reminder)];
         if (![_store saveReminder:reminder commit:NO error:error]) {
             [self _rollbackStoreAndRefetch];
             return NO;
@@ -240,9 +333,7 @@ static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder); // se
     }
     if (undoManager) {
         [self _registerUndoForBatchAddedEvents:addedEvents
-                              addedEventMakers:addedEventMakers
                                 addedReminders:addedReminders
-                           addedReminderMakers:addedReminderMakers
                             deletedEventMakers:deletedEventMakers
                          deletedReminderMakers:deletedReminderMakers
                                    undoManager:undoManager];
@@ -257,6 +348,19 @@ static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder); // se
     if (ev) return ev;
     EKCalendarItem *item = [_store calendarItemWithIdentifier:identifier];
     return [item isKindOfClass:[EKEvent class]] ? (EKEvent *)item : nil;
+}
+
+// Resolve exactly this occurrence across all calendars. Never fall back to another start date.
+- (EKEvent *)eventWithIdentifier:(NSString *)identifier startDate:(NSDate *)startDate {
+    if (identifier.length == 0 || !startDate || !self.calendarAccessGranted) return nil;
+    NSPredicate *predicate = [_store predicateForEventsWithStartDate:[startDate dateByAddingTimeInterval:-1]
+                                                           endDate:[startDate dateByAddingTimeInterval:1]
+                                                         calendars:nil];
+    for (EKEvent *event in [_store eventsMatchingPredicate:predicate]) {
+        if (([event.eventIdentifier isEqualToString:identifier] || [event.calendarItemIdentifier isEqualToString:identifier]) &&
+            [event.startDate isEqualToDate:startDate]) return event;
+    }
+    return nil;
 }
 
 - (EKReminder *)reminderWithIdentifier:(NSString *)identifier {
@@ -323,10 +427,10 @@ static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder); // se
              error:(NSError **)error {
     if ([item isKindOfClass:[EKEvent class]]) {
         EKEvent *event = (EKEvent *)item;
-        NSArray *beforeState = [self _editStateForEvent:event];
+        NSArray *beforeState = OwnedStateForItem(event);
         EventRestorer restore = EventRestorerForEvent(event);
         if (changes) changes(event);
-        if ([[self _editStateForEvent:event] isEqual:beforeState]) {
+        if ([OwnedStateForItem(event) isEqual:beforeState]) {
             return YES;
         }
         if (![_store saveEvent:event span:span commit:YES error:error]) {
@@ -336,24 +440,11 @@ static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder); // se
         if (undoManager) {
             NSString *eventID = event.eventIdentifier ?: event.calendarItemIdentifier ?: @"";
             NSDate *savedStart = event.startDate;
-            NSArray *fingerprint = [self _undoFingerprintForEvent:event];
+            NSArray *fingerprint = OwnedStateForItem(event);
             __weak NSUndoManager *weakUndo = undoManager;
             [undoManager registerUndoWithTarget:self handler:^(EventCenter *ec) {
-                EKEvent *saved = nil;
-                if (savedStart) {
-                    NSPredicate *pred = [ec->_store predicateForEventsWithStartDate:[savedStart dateByAddingTimeInterval:-1]
-                                                                            endDate:[savedStart dateByAddingTimeInterval:86400]
-                                                                          calendars:nil];
-                    for (EKEvent *cand in [ec->_store eventsMatchingPredicate:pred]) {
-                        NSString *cid = cand.eventIdentifier ?: cand.calendarItemIdentifier ?: @"";
-                        if ([cid isEqualToString:eventID] && [cand.startDate isEqualToDate:savedStart]) {
-                            saved = cand;
-                            break;
-                        }
-                    }
-                }
-                if (!saved) saved = [ec eventWithIdentifier:eventID];
-                if (!saved || ![[ec _undoFingerprintForEvent:saved] isEqual:fingerprint]) {
+                EKEvent *saved = [ec eventWithIdentifier:eventID startDate:savedStart];
+                if (!saved || ![OwnedStateForItem(saved) isEqual:fingerprint]) {
                     NSBeep();
                     return;
                 }
@@ -370,10 +461,10 @@ static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder); // se
     }
     if ([item isKindOfClass:[EKReminder class]]) {
         EKReminder *reminder = (EKReminder *)item;
-        NSArray *beforeState = [self _editStateForReminder:reminder];
+        NSArray *beforeState = OwnedStateForItem(reminder);
         ReminderRestorer restore = ReminderRestorerForReminder(reminder);
         if (changes) changes(reminder);
-        if ([[self _editStateForReminder:reminder] isEqual:beforeState]) {
+        if ([OwnedStateForItem(reminder) isEqual:beforeState]) {
             return YES;
         }
         if (![_store saveReminder:reminder commit:YES error:error]) {
@@ -382,11 +473,11 @@ static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder); // se
         }
         if (undoManager) {
             NSString *remID = reminder.calendarItemIdentifier ?: @"";
-            NSArray *fingerprint = [self _undoFingerprintForReminder:reminder];
+            NSArray *fingerprint = OwnedStateForItem(reminder);
             __weak NSUndoManager *weakUndo = undoManager;
             [undoManager registerUndoWithTarget:self handler:^(EventCenter *ec) {
                 EKReminder *saved = [ec reminderWithIdentifier:remID];
-                if (!saved || ![[ec _undoFingerprintForReminder:saved] isEqual:fingerprint]) {
+                if (!saved || ![OwnedStateForItem(saved) isEqual:fingerprint]) {
                     NSBeep();
                     return;
                 }
@@ -524,39 +615,43 @@ static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder); // se
 #pragma mark - Undo (main thread)
 
 - (void)_registerUndoForBatchAddedEvents:(NSArray<EKEvent *> *)events
-                        addedEventMakers:(NSArray<EventMaker> *)eventMakers
                           addedReminders:(NSArray<EKReminder *> *)reminders
-                     addedReminderMakers:(NSArray<ReminderMaker> *)reminderMakers
                       deletedEventMakers:(NSArray<EventMaker> *)deletedEventMakers
                    deletedReminderMakers:(NSArray<ReminderMaker> *)deletedReminderMakers
                              undoManager:(NSUndoManager *)undoManager {
     NSMutableArray<NSString *> *eventIDs = [NSMutableArray new];
+    NSMutableArray<NSDate *> *eventStarts = [NSMutableArray new];
     NSMutableArray<NSArray *> *eventFingerprints = [NSMutableArray new];
     for (EKEvent *event in events) {
         [eventIDs addObject:event.eventIdentifier ?: event.calendarItemIdentifier ?: @""];
-        [eventFingerprints addObject:[self _undoFingerprintForEvent:event]];
+        [eventStarts addObject:event.startDate];
+        [eventFingerprints addObject:OwnedStateForItem(event)];
     }
     NSMutableArray<NSString *> *reminderIDs = [NSMutableArray new];
     NSMutableArray<NSArray *> *reminderFingerprints = [NSMutableArray new];
     for (EKReminder *reminder in reminders) {
         [reminderIDs addObject:reminder.calendarItemIdentifier ?: @""];
-        [reminderFingerprints addObject:[self _undoFingerprintForReminder:reminder]];
+        [reminderFingerprints addObject:OwnedStateForItem(reminder)];
     }
     __weak NSUndoManager *weakUndoManager = undoManager;
     [undoManager registerUndoWithTarget:self handler:^(EventCenter *ec) {
+        // Validate the entire inverse batch before making or staging any change.
+        // The same path registers redo, so missing targets never become partial success.
         NSMutableArray<EKEvent *> *savedEvents = [NSMutableArray new];
+        NSMutableArray<NSNumber *> *spans = [NSMutableArray new];
         for (NSUInteger i = 0; i < eventIDs.count; i++) {
-            EKEvent *saved = [ec eventWithIdentifier:eventIDs[i]];
-            if (saved == nil || ![[ec _undoFingerprintForEvent:saved] isEqual:eventFingerprints[i]]) {
+            EKEvent *saved = [ec eventWithIdentifier:eventIDs[i] startDate:eventStarts[i]];
+            if (!saved || ![OwnedStateForItem(saved) isEqual:eventFingerprints[i]]) {
                 NSBeep();
                 return;
             }
             [savedEvents addObject:saved];
+            [spans addObject:@(saved.hasRecurrenceRules ? EKSpanFutureEvents : EKSpanThisEvent)];
         }
         NSMutableArray<EKReminder *> *savedReminders = [NSMutableArray new];
         for (NSUInteger i = 0; i < reminderIDs.count; i++) {
             EKReminder *saved = [ec _reminderWithIdentifier:reminderIDs[i]];
-            if (saved == nil || ![[ec _undoFingerprintForReminder:saved] isEqual:reminderFingerprints[i]]) {
+            if (!saved || ![OwnedStateForItem(saved) isEqual:reminderFingerprints[i]]) {
                 NSBeep();
                 return;
             }
@@ -566,74 +661,16 @@ static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder); // se
         for (EventMaker maker in deletedEventMakers) [restoredEvents addObject:maker(ec->_store)];
         NSMutableArray<EKReminder *> *restoredReminders = [NSMutableArray new];
         for (ReminderMaker maker in deletedReminderMakers) [restoredReminders addObject:maker(ec->_store)];
-
         NSError *error = nil;
-        for (EKEvent *saved in savedEvents) {
-            EKSpan span = saved.hasRecurrenceRules ? EKSpanFutureEvents : EKSpanThisEvent;
-            if (![ec->_store removeEvent:saved span:span commit:NO error:&error]) {
-                [ec _rollbackStoreAndRefetch];
-                if (error != nil) [[NSAlert alertWithError:error] runModal];
-                return;
-            }
+        if (![ec applyBatchChangesWithAddedEvents:restoredEvents
+                                  addedReminders:restoredReminders
+                                   deletedEvents:savedEvents
+                               deletedEventSpans:spans
+                                deletedReminders:savedReminders
+                                     undoManager:weakUndoManager
+                                           error:&error] && error) {
+            [[NSAlert alertWithError:error] runModal];
         }
-        for (EKReminder *saved in savedReminders) {
-            if (![ec->_store removeReminder:saved commit:NO error:&error]) {
-                [ec _rollbackStoreAndRefetch];
-                if (error != nil) [[NSAlert alertWithError:error] runModal];
-                return;
-            }
-        }
-        for (EKEvent *restored in restoredEvents) {
-            if (![ec->_store saveEvent:restored span:EKSpanThisEvent commit:NO error:&error]) {
-                [ec _rollbackStoreAndRefetch];
-                if (error != nil) [[NSAlert alertWithError:error] runModal];
-                return;
-            }
-        }
-        for (EKReminder *restored in restoredReminders) {
-            if (![ec->_store saveReminder:restored commit:NO error:&error]) {
-                [ec _rollbackStoreAndRefetch];
-                if (error != nil) [[NSAlert alertWithError:error] runModal];
-                return;
-            }
-        }
-        if (![ec->_store commit:&error]) {
-            [ec _rollbackStoreAndRefetch];
-            if (error != nil) [[NSAlert alertWithError:error] runModal];
-            return;
-        }
-        [ec refetchAll];
-        [weakUndoManager registerUndoWithTarget:ec handler:^(EventCenter *ec) {
-            NSMutableArray<EKEvent *> *copiedEvents = [NSMutableArray new];
-            for (EventMaker maker in eventMakers) [copiedEvents addObject:maker(ec->_store)];
-            NSMutableArray<EKReminder *> *copiedReminders = [NSMutableArray new];
-            for (ReminderMaker maker in reminderMakers) [copiedReminders addObject:maker(ec->_store)];
-            NSMutableArray<EKEvent *> *toDeleteEvents = [NSMutableArray new];
-            NSMutableArray<NSNumber *> *toDeleteSpans = [NSMutableArray new];
-            for (EKEvent *restored in restoredEvents) {
-                NSString *rid = restored.eventIdentifier ?: restored.calendarItemIdentifier;
-                EKEvent *found = [ec eventWithIdentifier:rid];
-                if (found) {
-                    [toDeleteEvents addObject:found];
-                    [toDeleteSpans addObject:@(found.hasRecurrenceRules ? EKSpanFutureEvents : EKSpanThisEvent)];
-                }
-            }
-            NSMutableArray<EKReminder *> *toDeleteReminders = [NSMutableArray new];
-            for (EKReminder *restored in restoredReminders) {
-                EKReminder *found = [ec reminderWithIdentifier:restored.calendarItemIdentifier];
-                if (found) [toDeleteReminders addObject:found];
-            }
-            NSError *redoError = nil;
-            if (![ec applyBatchChangesWithAddedEvents:copiedEvents
-                                       addedReminders:copiedReminders
-                                        deletedEvents:toDeleteEvents
-                                    deletedEventSpans:toDeleteSpans
-                                     deletedReminders:toDeleteReminders
-                                          undoManager:weakUndoManager
-                                                error:&redoError]) {
-                if (redoError != nil) [[NSAlert alertWithError:redoError] runModal];
-            }
-        }];
     }];
 }
 
@@ -793,66 +830,6 @@ static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder); // se
 - (EKReminder *)_reminderWithIdentifier:(NSString *)identifier {
     EKCalendarItem *item = [_store calendarItemWithIdentifier:identifier];
     return [item isKindOfClass:[EKReminder class]] ? (EKReminder *)item : nil;
-}
-
-// The fields of an event that undo checks to tell whether it changed
-// after Itsycal saved it. The store may normalize saved dates, so
-// times are compared to the minute (the date pickers' precision),
-// and all-day events by start day only.
-- (NSArray *)_undoFingerprintForEvent:(EKEvent *)event {
-    id start, end;
-    if (event.isAllDay) {
-        start = [_cal startOfDayForDate:event.startDate];
-        end   = NSNull.null;
-    }
-    else {
-        start = @(floor(event.startDate.timeIntervalSinceReferenceDate / 60));
-        end   = @(floor(event.endDate.timeIntervalSinceReferenceDate / 60));
-    }
-    return @[event.title ?: @"",
-             event.calendar.calendarIdentifier ?: @"",
-             @(event.isAllDay), start, end];
-}
-
-- (NSArray *)_undoFingerprintForReminder:(EKReminder *)reminder {
-    BOOL hasTime = NO;
-    NSDate *due = DueDateForReminder(reminder, &hasTime, NULL);
-    id dueValue = due ? @(floor(due.timeIntervalSinceReferenceDate / 60)) : NSNull.null;
-    return @[reminder.title ?: @"",
-             reminder.calendar.calendarIdentifier ?: @"",
-             @(reminder.isCompleted), @(hasTime), dueValue];
-}
-
-- (NSArray *)_editStateForEvent:(EKEvent *)event {
-    NSMutableArray *alarmOffsets = [NSMutableArray new];
-    for (EKAlarm *alarm in event.alarms) [alarmOffsets addObject:@(alarm.relativeOffset)];
-    EKRecurrenceRule *rule = event.recurrenceRules.firstObject;
-    return @[
-        [self _undoFingerprintForEvent:event],
-        event.location ?: @"",
-        event.URL.absoluteString ?: @"",
-        event.notes ?: @"",
-        @(rule != nil),
-        @(rule.frequency),
-        @(rule.interval),
-        rule.recurrenceEnd.endDate ?: NSNull.null,
-        alarmOffsets
-    ];
-}
-
-- (NSArray *)_editStateForReminder:(EKReminder *)reminder {
-    EKRecurrenceRule *rule = reminder.recurrenceRules.firstObject;
-    return @[
-        [self _undoFingerprintForReminder:reminder],
-        reminder.URL.absoluteString ?: @"",
-        reminder.notes ?: @"",
-        @(reminder.priority),
-        @(rule != nil),
-        @(rule.frequency),
-        @(rule.interval),
-        rule.recurrenceEnd.endDate ?: NSNull.null,
-        AlarmValuesOfReminder(reminder) ?: @[]
-    ];
 }
 
 #pragma mark - Private (GCD thread pool)
@@ -1534,63 +1511,52 @@ static NSArray<NSDictionary *> *AlarmValuesOfReminder(EKReminder *reminder)
 // Undo
 // =========================================================================
 
-// Return a block that makes a new, unsaved copy of event, with the
-// fields Itsycal's new-event popover sets (see -[EventViewController
-// saveEvent:]). The block captures plain values, not EventKit
-// objects, because -[EKEventStore reset] discards unsaved objects.
+// Copied rules and alarms retain fields their public constructors cannot express.
+// Calendar objects are resolved by ID after a store reset.
+typedef void (^ItemRestorer)(EKEventStore *store, EKCalendarItem *target);
+static ItemRestorer ItemRestorerForItem(EKCalendarItem *item)
+{
+    NSString *title = [item.title copy];
+    NSString *location = [item.location copy];
+    NSString *notes = [item.notes copy];
+    NSURL *URL = [item.URL copy];
+    NSTimeZone *timeZone = [item.timeZone copy];
+    NSString *calendarID = [item.calendar.calendarIdentifier copy];
+    NSArray *rules = [[NSArray alloc] initWithArray:item.recurrenceRules ?: @[] copyItems:YES];
+    NSArray *alarms = CopyAlarms(item.alarms);
+    return ^(EKEventStore *store, EKCalendarItem *target) {
+        target.calendar = [store calendarWithIdentifier:calendarID];
+        target.title = title;
+        if (![(target.location ?: @"") isEqualToString:(location ?: @"")]) target.location = location;
+        target.notes = notes;
+        target.URL = URL;
+        target.timeZone = timeZone;
+        if (![RecurrenceValues(target.recurrenceRules) isEqual:RecurrenceValues(rules)]) {
+            target.recurrenceRules = [[NSArray alloc] initWithArray:rules copyItems:YES];
+        }
+        if (![AlarmValues(target.alarms) isEqual:AlarmValues(alarms)]) {
+            target.alarms = CopyAlarms(alarms);
+        }
+    };
+}
+
 static EventRestorer EventRestorerForEvent(EKEvent *event)
 {
-    NSString *title      = event.title;
-    NSString *location   = event.location;
-    NSURL *URL           = event.URL;
-    BOOL allDay          = event.isAllDay;
-    NSDate *startDate    = event.startDate;
-    NSDate *endDate      = event.endDate;
-    NSString *calendarID = event.calendar.calendarIdentifier;
-    NSString *notes      = event.notes;
-    NSTimeZone *timeZone = event.timeZone;
-    EKRecurrenceRule *rule = event.recurrenceRules.firstObject;
-    BOOL hasRule = rule != nil;
-    EKRecurrenceFrequency frequency = rule.frequency;
-    NSInteger interval   = rule.interval;
-    NSArray<EKRecurrenceDayOfWeek *> *daysOfTheWeek = [rule.daysOfTheWeek copy];
-    NSArray<NSNumber *> *daysOfTheMonth = [rule.daysOfTheMonth copy];
-    NSArray<NSNumber *> *monthsOfTheYear = [rule.monthsOfTheYear copy];
-    NSArray<NSNumber *> *weeksOfTheYear = [rule.weeksOfTheYear copy];
-    NSArray<NSNumber *> *daysOfTheYear = [rule.daysOfTheYear copy];
-    NSArray<NSNumber *> *setPositions = [rule.setPositions copy];
-    NSDate *ruleEndDate  = rule.recurrenceEnd.endDate;
-    NSUInteger ruleCount = rule.recurrenceEnd.occurrenceCount;
-    NSMutableArray<NSNumber *> *alarmOffsets = [NSMutableArray new];
-    for (EKAlarm *alarm in event.alarms) {
-        [alarmOffsets addObject:@(alarm.relativeOffset)];
-    }
-    return ^(EKEventStore *store, EKEvent *copy) {
-        copy.title     = title;
-        copy.location  = location;
-        copy.URL       = URL;
-        copy.allDay    = allDay;
-        copy.startDate = startDate;
-        copy.endDate   = endDate;
-        copy.calendar  = [store calendarWithIdentifier:calendarID];
-        copy.notes     = notes;
-        // timeZone MUST be nil for an all-day event, and set after allDay.
-        copy.timeZone  = allDay ? nil : timeZone;
-        if (hasRule) {
-            EKRecurrenceEnd *end = ruleEndDate
-                ? [EKRecurrenceEnd recurrenceEndWithEndDate:ruleEndDate]
-                : (ruleCount > 0 ? [EKRecurrenceEnd recurrenceEndWithOccurrenceCount:ruleCount] : nil);
-            copy.recurrenceRules = @[[[EKRecurrenceRule alloc] initRecurrenceWithFrequency:frequency interval:interval daysOfTheWeek:daysOfTheWeek daysOfTheMonth:daysOfTheMonth monthsOfTheYear:monthsOfTheYear weeksOfTheYear:weeksOfTheYear daysOfTheYear:daysOfTheYear setPositions:setPositions end:end]];
-        } else {
-            copy.recurrenceRules = nil;
+    ItemRestorer restore = ItemRestorerForItem(event);
+    BOOL allDay = event.isAllDay;
+    NSDate *startDate = [event.startDate copy];
+    NSDate *endDate = [event.endDate copy];
+    EKStructuredLocation *location = [event.structuredLocation copy];
+    EKEventAvailability availability = event.availability;
+    return ^(EKEventStore *store, EKEvent *target) {
+        target.allDay = allDay;
+        target.startDate = startDate;
+        target.endDate = endDate;
+        restore(store, target); // Sets the captured time zone after allDay and dates.
+        if (![StructuredLocationValues(target.structuredLocation) isEqual:StructuredLocationValues(location)]) {
+            target.structuredLocation = [location copy];
         }
-        // Replace any default alarms with the event's own.
-        for (EKAlarm *alarm in [copy.alarms copy]) {
-            [copy removeAlarm:alarm];
-        }
-        for (NSNumber *offset in alarmOffsets) {
-            [copy addAlarm:[EKAlarm alarmWithRelativeOffset:offset.doubleValue]];
-        }
+        if (availability != EKEventAvailabilityNotSupported) target.availability = availability;
     };
 }
 
@@ -1606,55 +1572,19 @@ static EventMaker EventMakerForEvent(EKEvent *event)
 
 static ReminderRestorer ReminderRestorerForReminder(EKReminder *reminder)
 {
-    NSString *title = reminder.title;
-    NSString *calendarID = reminder.calendar.calendarIdentifier;
-    NSString *notes = reminder.notes;
-    NSURL *URL = reminder.URL;
+    ItemRestorer restore = ItemRestorerForItem(reminder);
     NSUInteger priority = reminder.priority;
     NSDateComponents *dueDateComponents = [reminder.dueDateComponents copy];
     NSDateComponents *startDateComponents = [reminder.startDateComponents copy];
-    EKRecurrenceRule *rule = reminder.recurrenceRules.firstObject;
-    BOOL hasRule = rule != nil;
-    EKRecurrenceFrequency frequency = rule.frequency;
-    NSInteger interval = rule.interval;
-    NSArray<EKRecurrenceDayOfWeek *> *daysOfTheWeek = [rule.daysOfTheWeek copy];
-    NSArray<NSNumber *> *daysOfTheMonth = [rule.daysOfTheMonth copy];
-    NSArray<NSNumber *> *monthsOfTheYear = [rule.monthsOfTheYear copy];
-    NSArray<NSNumber *> *weeksOfTheYear = [rule.weeksOfTheYear copy];
-    NSArray<NSNumber *> *daysOfTheYear = [rule.daysOfTheYear copy];
-    NSArray<NSNumber *> *setPositions = [rule.setPositions copy];
-    NSDate *ruleEndDate = rule.recurrenceEnd.endDate;
-    NSUInteger ruleCount = rule.recurrenceEnd.occurrenceCount;
-    NSArray<NSDictionary *> *alarmValues = AlarmValuesOfReminder(reminder);
-    return ^(EKEventStore *store, EKReminder *copy) {
-        copy.title = title;
-        copy.calendar = [store calendarWithIdentifier:calendarID];
-        copy.notes = notes;
-        copy.URL = URL;
-        copy.priority = priority;
-        copy.dueDateComponents = [dueDateComponents copy];
-        copy.startDateComponents = [startDateComponents copy];
-        if (hasRule) {
-            EKRecurrenceEnd *end = ruleEndDate
-                ? [EKRecurrenceEnd recurrenceEndWithEndDate:ruleEndDate]
-                : (ruleCount > 0 ? [EKRecurrenceEnd recurrenceEndWithOccurrenceCount:ruleCount] : nil);
-            copy.recurrenceRules = @[[[EKRecurrenceRule alloc] initRecurrenceWithFrequency:frequency interval:interval daysOfTheWeek:daysOfTheWeek daysOfTheMonth:daysOfTheMonth monthsOfTheYear:monthsOfTheYear weeksOfTheYear:weeksOfTheYear daysOfTheYear:daysOfTheYear setPositions:setPositions end:end]];
-        } else {
-            copy.recurrenceRules = nil;
-        }
-        if (alarmValues != nil) {
-            for (EKAlarm *alarm in [copy.alarms copy]) {
-                [copy removeAlarm:alarm];
-            }
-            for (NSDictionary *value in alarmValues) {
-                EKAlarm *alarm = value[@"absoluteDate"]
-                    ? [EKAlarm alarmWithAbsoluteDate:value[@"absoluteDate"]]
-                    : [EKAlarm alarmWithRelativeOffset:[value[@"relativeOffset"] doubleValue]];
-                alarm.emailAddress = value[@"emailAddress"];
-                alarm.soundName = value[@"soundName"];
-                [copy addAlarm:alarm];
-            }
-        }
+    BOOL completed = reminder.isCompleted;
+    NSDate *completionDate = [reminder.completionDate copy];
+    return ^(EKEventStore *store, EKReminder *target) {
+        restore(store, target);
+        target.priority = priority;
+        target.dueDateComponents = [dueDateComponents copy];
+        target.startDateComponents = [startDateComponents copy];
+        if (target.isCompleted != completed) target.completed = completed;
+        if (completionDate) target.completionDate = completionDate;
     };
 }
 

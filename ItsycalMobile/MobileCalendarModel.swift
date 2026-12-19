@@ -128,6 +128,36 @@ public enum MobileCalendarCore {
     public static let chipHeight = 14.0
     public static let chipSpacing = 1.0
 
+    /// Query only the month and agenda, never the empty gap between distant dates.
+    /// Six buffer days make the last lookahead day's seven-day preview complete.
+    public static func fetchRanges(visibleMonth: Date, selectedDate: Date, weekStartDOW: Int, lookaheadDays: Int, calendar: Calendar) -> [DateInterval] {
+        let grid = monthGrid(containing: visibleMonth, weekStartDOW: weekStartDOW, calendar: calendar)
+        guard let first = grid.first?.first, let last = grid.last?.last,
+              let gridEnd = calendar.date(byAdding: .day, value: 1, to: last),
+              let agendaEnd = calendar.date(byAdding: .day, value: max(1, lookaheadDays), to: calendar.startOfDay(for: selectedDate)),
+              let bufferedEnd = calendar.date(byAdding: .day, value: 6, to: agendaEnd) else { return [] }
+        let ranges = [DateInterval(start: first, end: gridEnd), DateInterval(start: calendar.startOfDay(for: selectedDate), end: bufferedEnd)].sorted { $0.start < $1.start }
+        if ranges[0].end >= ranges[1].start {
+            return [DateInterval(start: ranges[0].start, end: max(ranges[0].end, ranges[1].end))]
+        }
+        return ranges
+    }
+
+    /// EventKit truncates queries beyond four years; keep every query under that limit.
+    public static func eventQueryChunks(_ ranges: [DateInterval], calendar: Calendar) -> [DateInterval] {
+        var chunks: [DateInterval] = []
+        for range in ranges {
+            var start = range.start
+            while start < range.end {
+                guard let boundary = calendar.date(byAdding: .year, value: 3, to: start), boundary > start else { break }
+                let end = min(boundary, range.end)
+                chunks.append(DateInterval(start: start, end: end))
+                start = end
+            }
+        }
+        return chunks
+    }
+
     /// How many item chips fit in a month cell of `cellHeight`, and how many
     /// are left over for the "+N" count. Zero visible means the cell is too
     /// short for chips and shows colour dots instead.

@@ -97,12 +97,20 @@
 
     if ([alert runModal] != NSAlertFirstButtonReturn) return;
 
-    MOEnableLoginItem(NO);
-    [AIAssistantBridge removeAllAppResidues];
+    NSError *error = nil;
+    if (!MODisableLoginItem(&error) ||
+        ![AIAssistantBridge removeAllAppResiduesAndReturnError:&error]) {
+        [[NSAlert alertWithError:error] runModal];
+        return;
+    }
 
     NSURL *bundleURL = [[NSBundle mainBundle] bundleURL];
     [[NSWorkspace sharedWorkspace] recycleURLs:@[bundleURL] completionHandler:^(NSDictionary<NSURL *,NSURL *> * _Nonnull newURLs, NSError * _Nullable error) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (error) {
+                [[NSAlert alertWithError:error] runModal];
+                return;
+            }
             [NSApp terminate:nil];
         });
     }];

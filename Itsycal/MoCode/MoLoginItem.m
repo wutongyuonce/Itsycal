@@ -9,10 +9,18 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
+static BOOL LoginItemMatchesApp(NSURL *itemURL, NSURL *appURL)
+{
+    if (!itemURL.isFileURL || !appURL.isFileURL) return NO;
+    NSString *itemPath = itemURL.URLByStandardizingPath.URLByResolvingSymlinksInPath.path;
+    NSString *appPath = appURL.URLByStandardizingPath.URLByResolvingSymlinksInPath.path;
+    return [itemPath isEqualToString:appPath];
+}
+
 BOOL MOIsLoginItemEnabled(void)
 {
     BOOL isEnabled = NO;
-    NSString *appPath = [[NSBundle mainBundle] bundlePath];
+    NSURL *appURL = [[NSBundle mainBundle] bundleURL];
     LSSharedFileListRef loginItemsRef = LSSharedFileListCreate(NULL, kLSSharedFileListSessionLoginItems, NULL);
 
     if (loginItemsRef) {
@@ -21,7 +29,7 @@ BOOL MOIsLoginItemEnabled(void)
         for (id item in loginItems) {
             LSSharedFileListItemRef itemRef = (__bridge LSSharedFileListItemRef)item;
             NSURL *pathURL = CFBridgingRelease(LSSharedFileListItemCopyResolvedURL(itemRef, 0, NULL));
-            if (pathURL && [pathURL.path hasPrefix:appPath]) {
+            if (LoginItemMatchesApp(pathURL, appURL)) {
                 isEnabled = YES;
                 break;
             }
@@ -31,31 +39,43 @@ BOOL MOIsLoginItemEnabled(void)
     return isEnabled;
 }
 
+BOOL MODisableLoginItem(NSError **error)
+{
+    NSURL *appURL = [[NSBundle mainBundle] bundleURL];
+    LSSharedFileListRef loginItemsRef = LSSharedFileListCreate(NULL, kLSSharedFileListSessionLoginItems, NULL);
+    NSArray *loginItems = loginItemsRef ? CFBridgingRelease(LSSharedFileListCopySnapshot(loginItemsRef, NULL)) : nil;
+    OSStatus status = loginItems ? noErr : kLSUnknownErr;
+    for (id item in loginItems) {
+        LSSharedFileListItemRef itemRef = (__bridge LSSharedFileListItemRef)item;
+        NSURL *pathURL = CFBridgingRelease(LSSharedFileListItemCopyResolvedURL(itemRef, 0, NULL));
+        if (LoginItemMatchesApp(pathURL, appURL)) {
+            status = LSSharedFileListItemRemove(loginItemsRef, itemRef);
+            if (status != noErr) break;
+        }
+    }
+    if (loginItemsRef) CFRelease(loginItemsRef);
+    if (status != noErr && error) {
+        *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:@{
+            NSLocalizedDescriptionKey: NSLocalizedString(@"Could not remove Itsycal's login item.", @""),
+        }];
+    }
+    return status == noErr;
+}
+
 void MOEnableLoginItem(BOOL enable)
 {
+    if (!enable) {
+        MODisableLoginItem(NULL);
+        return;
+    }
     NSString *appPath = [[NSBundle mainBundle] bundlePath];
     LSSharedFileListRef loginItemsRef = LSSharedFileListCreate(NULL, kLSSharedFileListSessionLoginItems, NULL);
 
     if (loginItemsRef) {
-        if (enable) {
-            // We call LSSharedFileListInsertItemURL to insert the item at the bottom of Login Items list.
-            CFURLRef url = (__bridge CFURLRef)[NSURL fileURLWithPath:appPath];
-            LSSharedFileListItemRef item = LSSharedFileListInsertItemURL(loginItemsRef, kLSSharedFileListItemLast, NULL, NULL, url, NULL, NULL);
-            if (item != NULL) CFRelease(item);
-        }
-        else {
-            // Grab the contents of the shared file list (LSSharedFileListItemRef objects)
-            // and pop it in an array so we can iterate through it to find our item.
-            UInt32 seedValue;
-            NSArray *loginItems = CFBridgingRelease(LSSharedFileListCopySnapshot(loginItemsRef, &seedValue));
-            for (id item in loginItems) {
-                LSSharedFileListItemRef itemRef = (__bridge LSSharedFileListItemRef)item;
-                NSURL *pathURL = CFBridgingRelease(LSSharedFileListItemCopyResolvedURL(itemRef, 0, NULL));
-                if (pathURL && [pathURL.path hasPrefix:appPath]) {
-                    LSSharedFileListItemRemove(loginItemsRef, itemRef); // Deleting the item
-                }
-            }
-        }
+        // We call LSSharedFileListInsertItemURL to insert the item at the bottom of Login Items list.
+        CFURLRef url = (__bridge CFURLRef)[NSURL fileURLWithPath:appPath];
+        LSSharedFileListItemRef item = LSSharedFileListInsertItemURL(loginItemsRef, kLSSharedFileListItemLast, NULL, NULL, url, NULL, NULL);
+        if (item != NULL) CFRelease(item);
         CFRelease(loginItemsRef);
     }
 }

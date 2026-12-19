@@ -3,6 +3,7 @@ import SwiftUI
 
 @main
 struct ItsycalMobileApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var eventStore = MobileEventStore()
 
     var body: some Scene {
@@ -10,6 +11,9 @@ struct ItsycalMobileApp: App {
             MobileRootView(eventStore: eventStore)
                 .task {
                     await eventStore.requestInitialAccess()
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { eventStore.reloadAll() }
                 }
                 // Tapping a day (or the title) in a widget opens that day.
                 .onOpenURL { url in
@@ -112,7 +116,7 @@ struct MobileRootView: View {
             }
             .alert("确认撤回操作？", isPresented: $showUndoConfirm) {
                 Button("确认撤回", role: .destructive) {
-                    eventStore.undo()
+                    Task { await eventStore.undo() }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -149,109 +153,158 @@ final class MobileAIAssistantViewModel: ObservableObject {
 
     @Published var inputText: String = ""
     @Published var bubbles: [Bubble] = []
-    @Published var drafts: [AIProposedItem] = []
+    @Published var drafts: [AIProposedItem] = [] {
+        didSet { persist() }
+    }
     @Published var sessions: [AISessionRecord] = []
     @Published var activeSessionID: String = ""
     @Published var isLoading: Bool = false
+    @Published var isCommitting: Bool = false
 
     private var history: [AIChatMessage] = []
     private var currentTask: Task<Void, Never>?
+    private var cacheObserver: NSObjectProtocol?
+    private var isUpdatingSession = false
+    private let configStore: AIConfigStore
+    private let executeRound: AIRoundExecutor
 
     var selectedCount: Int { drafts.filter(\.selected).count }
 
-    init() {
+    init(configStore: AIConfigStore = .shared, executeRound: @escaping AIRoundExecutor = AILLMClient.executeCodeModeRound) {
+        self.configStore = configStore
+        self.executeRound = executeRound
         restore()
+        cacheObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name("ItsycalAICacheDidClear"), object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.cancelCurrentRequest()
+                self?.restore()
+            }
+        }
+    }
+
+    deinit {
+        if let cacheObserver { NotificationCenter.default.removeObserver(cacheObserver) }
     }
 
     func restore() {
+        isUpdatingSession = true
+        defer { isUpdatingSession = false }
         let archive = AISessionStore.loadArchive()
         sessions = archive.sessions
         activeSessionID = archive.activeSessionID
-        let snap = AISessionStore.load()
-        history = snap.history
-        bubbles = snap.bubbles.map { Bubble(isUser: $0.isUser, text: $0.text, isError: $0.isError) }
-        drafts = snap.drafts
+        let session = archive.sessions.first { $0.id == activeSessionID }
+        history = session?.history ?? []
+        bubbles = (session?.bubbles ?? []).map { Bubble(isUser: $0.isUser, text: $0.text, isError: $0.isError) }
+        drafts = session?.drafts ?? []
     }
 
-    func sendPrompt(using eventStore: MobileEventStore) {
+    @discardableResult
+    func sendPrompt(using eventStore: MobileEventStore) -> Task<Void, Never>? {
         let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isLoading else { return }
+        guard !text.isEmpty, !isLoading, !isCommitting else { return nil }
         inputText = ""
         bubbles.append(Bubble(isUser: true, text: text, isError: false))
-        persist()
+        guard persist() else { return nil }
 
-        let config = AIConfigStore.shared.load()
+        let config = configStore.load()
         guard config.isConfigured else {
             bubbles.append(Bubble(isUser: false, text: AICodeModeError.notConfigured.localizedDescription, isError: true))
             persist()
-            return
+            return nil
         }
 
         let hostContext = eventStore.buildAIHostContext(currentDrafts: drafts)
+        let sessionID = activeSessionID
         isLoading = true
 
         currentTask = Task {
             defer {
-                isLoading = false
-                currentTask = nil
+                if !Task.isCancelled {
+                    isLoading = false
+                    currentTask = nil
+                }
             }
             do {
-                let result = try await AILLMClient.executeCodeModeRound(
-                    userText: text,
-                    config: config,
-                    history: history,
-                    hostContext: hostContext
-                )
-
-                guard !Task.isCancelled else { return }
+                let result = try await executeRound(text, config, history, hostContext)
+                guard !Task.isCancelled, activeSessionID == sessionID,
+                      AISessionStore.loadArchive().sessions.contains(where: { $0.id == sessionID }) else { return }
                 history.append(AIChatMessage(role: .user, content: text))
                 history.append(AIChatMessage(role: .assistant, content: result.reply))
-                drafts = result.items
                 bubbles.append(Bubble(isUser: false, text: result.reply, isError: false))
-                persist()
+                drafts = result.items
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, activeSessionID == sessionID else { return }
                 bubbles.append(Bubble(isUser: false, text: error.localizedDescription, isError: true))
                 persist()
             }
         }
+        return currentTask
+    }
+
+    func cancelCurrentRequest() {
+        currentTask?.cancel()
+        currentTask = nil
+        isLoading = false
     }
 
     func startNewConversation() {
-        currentTask?.cancel()
-        isLoading = false
-        AISessionStore.startNewSession()
-        restore()
+        guard !isCommitting else { return }
+        cancelCurrentRequest()
+        do {
+            try AISessionStore.startNewSession()
+            restore()
+        } catch {
+            bubbles.append(Bubble(isUser: false, text: error.localizedDescription, isError: true))
+        }
     }
 
     func selectSession(_ id: String) {
-        currentTask?.cancel()
-        isLoading = false
-        AISessionStore.switchSession(to: id)
-        restore()
+        guard !isCommitting else { return }
+        cancelCurrentRequest()
+        do {
+            try AISessionStore.switchSession(to: id)
+            restore()
+        } catch {
+            bubbles.append(Bubble(isUser: false, text: error.localizedDescription, isError: true))
+        }
     }
 
     func discardDrafts() {
+        guard !isCommitting else { return }
+        cancelCurrentRequest()
         drafts.removeAll()
-        persist()
     }
 
-    func recordExecution(of chosen: [AIProposedItem]) {
+    @discardableResult
+    func recordExecution(of chosen: [AIProposedItem]) -> Bool {
         let summary = AISessionStore.executionSummary(for: chosen)
         history.append(AIChatMessage(role: .assistant, content: summary))
         bubbles.append(Bubble(isUser: false, text: summary, isError: false))
+        isUpdatingSession = true
         drafts.removeAll()
-        persist()
+        isUpdatingSession = false
+        return persist()
     }
 
-    private func persist() {
-        let records = bubbles.suffix(AISessionStore.maxMessagesPerSession).map {
-            AISessionSnapshot.BubbleRecord(isUser: $0.isUser, text: $0.text, isError: $0.isError)
+    @discardableResult
+    private func persist() -> Bool {
+        guard !isUpdatingSession else { return true }
+        do {
+            if activeSessionID.isEmpty {
+                activeSessionID = try AISessionStore.startNewSession().activeSessionID
+            }
+            let records = bubbles.suffix(AISessionStore.maxMessagesPerSession).map {
+                AISessionSnapshot.BubbleRecord(isUser: $0.isUser, text: $0.text, isError: $0.isError)
+            }
+            try AISessionStore.save(AISessionSnapshot(history: Array(history.suffix(AISessionStore.maxMessagesPerSession)), bubbles: records, drafts: drafts), sessionID: activeSessionID)
+            sessions = AISessionStore.loadArchive().sessions
+            return true
+        } catch {
+            bubbles.append(Bubble(isUser: false, text: error.localizedDescription, isError: true))
+            return false
         }
-        AISessionStore.save(AISessionSnapshot(history: Array(history.suffix(AISessionStore.maxMessagesPerSession)), bubbles: records, drafts: drafts))
-        let archive = AISessionStore.loadArchive()
-        sessions = archive.sessions
-        activeSessionID = archive.activeSessionID
     }
 }
 
@@ -263,7 +316,7 @@ struct MobileAIAssistantSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     private var canSend: Bool {
-        !vm.isLoading && !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !vm.isLoading && !vm.isCommitting && !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -291,6 +344,7 @@ struct MobileAIAssistantSheet: View {
                             .foregroundStyle(.secondary)
                             .padding(.top, 6)
                         ForEach($vm.drafts) { draftCard($0) }
+                            .disabled(vm.isCommitting)
                     }
                 }
                 .padding(16)
@@ -301,7 +355,7 @@ struct MobileAIAssistantSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") { dismiss() }.disabled(vm.isCommitting)
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
                     if vm.sessions.count > 1 || !vm.bubbles.isEmpty {
@@ -321,6 +375,7 @@ struct MobileAIAssistantSheet: View {
                             Image(systemName: "clock.arrow.circlepath")
                         }
                         .accessibilityLabel("切换历史会话")
+                        .disabled(vm.isCommitting)
                     }
                     Button {
                         vm.startNewConversation()
@@ -328,8 +383,10 @@ struct MobileAIAssistantSheet: View {
                         Image(systemName: "plus.bubble")
                     }
                     .accessibilityLabel("新建对话")
+                    .disabled(vm.isCommitting)
                 }
             }
+            .onDisappear { vm.cancelCurrentRequest() }
         }
     }
 
@@ -392,17 +449,19 @@ struct MobileAIAssistantSheet: View {
                         Button("放弃") {
                             vm.discardDrafts()
                         }
+                        .disabled(vm.isCommitting)
                         .buttonStyle(.glass)
                         Spacer()
                         Button("确认执行 \(vm.selectedCount) 项", action: confirm)
                             .buttonStyle(.glassProminent)
-                            .disabled(vm.selectedCount == 0 || vm.isLoading)
+                            .disabled(vm.selectedCount == 0 || vm.isLoading || vm.isCommitting)
                     }
                 }
                 HStack(spacing: 8) {
                     TextField(vm.drafts.isEmpty ? "输入日程或提醒事项…" : "输入调整意见…", text: $vm.inputText)
                         .submitLabel(.send)
                         .onSubmit { vm.sendPrompt(using: eventStore) }
+                        .disabled(vm.isCommitting)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 11)
                         .glassEffect(in: .capsule)
@@ -423,15 +482,21 @@ struct MobileAIAssistantSheet: View {
     }
 
     private func confirm() {
+        guard !vm.isCommitting, !vm.isLoading else { return }
+        let chosen = vm.drafts.filter(\.selected)
+        guard !chosen.isEmpty else { return }
+        let sessionID = vm.activeSessionID
+        vm.isCommitting = true
         Task {
-            let chosen = vm.drafts.filter(\.selected)
+            defer { vm.isCommitting = false }
             if chosen.contains(where: { $0.kind == .reminder }) && !eventStore.remindersAuthorized {
                 _ = await eventStore.requestRemindersAccess()
             }
             do {
+                guard vm.activeSessionID == sessionID,
+                      AISessionStore.loadArchive().sessions.contains(where: { $0.id == sessionID }) else { return }
                 try eventStore.applyBatchChanges(chosen)
-                vm.recordExecution(of: chosen)
-                dismiss()
+                if vm.recordExecution(of: chosen) { dismiss() }
             } catch {
                 vm.bubbles.append(.init(isUser: false, text: error.localizedDescription, isError: true))
             }
@@ -467,7 +532,7 @@ struct MobileSettingsSheet: View {
                         get: { aiConfig.protocolKind },
                         set: { newKind in
                             aiConfig.switchProtocol(to: newKind)
-                            AIConfigStore.shared.save(aiConfig)
+                            saveAIConfig()
                         }
                     )) {
                         ForEach(AIProtocolKind.allCases, id: \.self) { kind in
@@ -487,15 +552,18 @@ struct MobileSettingsSheet: View {
                         Text(cacheSize)
                             .foregroundStyle(.secondary)
                         Button("清理缓存") {
-                            AISessionStore.clearCache()
-                            cacheSize = "已清理 (0 KB)"
+                            do {
+                                try AISessionStore.clearCache()
+                                cacheSize = "已清理 (0 KB)"
+                            } catch { eventStore.report(error) }
                         }
                     }
 
                     if !aiConfig.apiKey.isEmpty {
                         Button("清除 Keychain 中的 API Key", role: .destructive) {
+                            let previousKey = aiConfig.apiKey
                             aiConfig.apiKey = ""
-                            AIConfigStore.shared.save(aiConfig)
+                            if !saveAIConfig() { aiConfig.apiKey = previousKey }
                         }
                     }
                 }
@@ -544,16 +612,26 @@ struct MobileSettingsSheet: View {
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .onDisappear {
-                AIConfigStore.shared.save(aiConfig)
+                saveAIConfig()
             }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
-                        AIConfigStore.shared.save(aiConfig)
-                        dismiss()
+                        if saveAIConfig() { dismiss() }
                     }
                 }
             }
+        }
+    }
+
+    @discardableResult
+    private func saveAIConfig() -> Bool {
+        do {
+            try AIConfigStore.shared.save(aiConfig)
+            return true
+        } catch {
+            eventStore.report(error)
+            return false
         }
     }
 }

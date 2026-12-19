@@ -1,9 +1,10 @@
 #!/bin/bash
 # Build and replace the local development app without retaining an old widget process.
 set -euo pipefail
+app="${INSTALL_APP_PATH:-/Applications/Itsycal.app}"
+app=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$app")
 cd "$(dirname "$0")/.."
 
-app="${INSTALL_APP_PATH:-/Applications/Itsycal.app}"
 derived="${TMPDIR:-/tmp}/itsycal-week-install"
 lsregister='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
 

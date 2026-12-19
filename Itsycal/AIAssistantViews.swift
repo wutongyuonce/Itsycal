@@ -145,9 +145,13 @@ final class AIAssistantViewModel: ObservableObject {
     private var conversationHistory: [AIChatMessage] = []
     private var currentTask: Task<Void, Never>?
     private var cacheObserver: NSObjectProtocol?
-    private var isRestoring = false
+    private var isUpdatingSession = false
+    private let configStore: AIConfigStore
+    private let executeRound: AIRoundExecutor
 
-    init() {
+    init(configStore: AIConfigStore = .shared, executeRound: @escaping AIRoundExecutor = AILLMClient.executeCodeModeRound) {
+        self.configStore = configStore
+        self.executeRound = executeRound
         restoreSession()
         cacheObserver = NotificationCenter.default.addObserver(
             forName: Notification.Name("ItsycalAICacheDidClear"),
@@ -155,6 +159,7 @@ final class AIAssistantViewModel: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                self?.cancelCurrentRequest()
                 self?.restoreSession()
             }
         }
@@ -171,53 +176,74 @@ final class AIAssistantViewModel: ObservableObject {
     }
 
     private func restoreSession() {
-        isRestoring = true
-        defer { isRestoring = false }
+        isUpdatingSession = true
+        defer { isUpdatingSession = false }
         let archive = AISessionStore.loadArchive()
         sessions = archive.sessions
         activeSessionID = archive.activeSessionID
-        let snap = AISessionStore.load()
-        conversationHistory = snap.history
-        bubbles = snap.bubbles.map { ChatBubble(isUser: $0.isUser, text: $0.text, isError: $0.isError) }
-        drafts = snap.drafts
+        let session = archive.sessions.first { $0.id == activeSessionID }
+        conversationHistory = session?.history ?? []
+        bubbles = (session?.bubbles ?? []).map { ChatBubble(isUser: $0.isUser, text: $0.text, isError: $0.isError) }
+        drafts = session?.drafts ?? []
     }
 
-    private func persistSession() {
-        guard !isRestoring else { return }
-        let records = bubbles.suffix(AISessionStore.maxMessagesPerSession).map {
-            AISessionSnapshot.BubbleRecord(isUser: $0.isUser, text: $0.text, isError: $0.isError)
+    @discardableResult
+    private func persistSession() -> Bool {
+        guard !isUpdatingSession else { return true }
+        do {
+            if activeSessionID.isEmpty {
+                activeSessionID = try AISessionStore.startNewSession().activeSessionID
+            }
+            let records = bubbles.suffix(AISessionStore.maxMessagesPerSession).map {
+                AISessionSnapshot.BubbleRecord(isUser: $0.isUser, text: $0.text, isError: $0.isError)
+            }
+            let historySlice = Array(conversationHistory.suffix(AISessionStore.maxMessagesPerSession))
+            try AISessionStore.save(AISessionSnapshot(history: historySlice, bubbles: records, drafts: drafts), sessionID: activeSessionID)
+            sessions = AISessionStore.loadArchive().sessions
+            return true
+        } catch {
+            bubbles.append(ChatBubble(isUser: false, text: error.localizedDescription, isError: true))
+            return false
         }
-        let historySlice = Array(conversationHistory.suffix(AISessionStore.maxMessagesPerSession))
-        AISessionStore.save(AISessionSnapshot(history: historySlice, bubbles: records, drafts: drafts))
-        let archive = AISessionStore.loadArchive()
-        sessions = archive.sessions
-        activeSessionID = archive.activeSessionID
     }
 
     func startNewConversation() {
+        guard !isCommitting else { return }
         cancelCurrentRequest()
-        AISessionStore.startNewSession()
-        restoreSession()
+        do {
+            try AISessionStore.startNewSession()
+            restoreSession()
+        } catch {
+            bubbles.append(ChatBubble(isUser: false, text: error.localizedDescription, isError: true))
+        }
     }
 
     func selectSession(_ id: String) {
+        guard !isCommitting else { return }
         cancelCurrentRequest()
-        AISessionStore.switchSession(to: id)
-        restoreSession()
+        do {
+            try AISessionStore.switchSession(to: id)
+            restoreSession()
+        } catch {
+            bubbles.append(ChatBubble(isUser: false, text: error.localizedDescription, isError: true))
+        }
     }
 
     func discardDrafts() {
+        guard !isCommitting else { return }
+        cancelCurrentRequest()
         drafts.removeAll()
     }
 
-    func sendPrompt() {
+    @discardableResult
+    func sendPrompt() -> Task<Void, Never>? {
         let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isLoading else { return }
+        guard !text.isEmpty, !isLoading, !isCommitting else { return nil }
         inputText = ""
         bubbles.append(ChatBubble(isUser: true, text: text, isError: false))
-        persistSession()
+        guard persistSession() else { return nil }
 
-        let config = AIConfigStore.shared.load()
+        let config = configStore.load()
         guard config.isConfigured else {
             bubbles.append(ChatBubble(
                 isUser: false,
@@ -225,58 +251,59 @@ final class AIAssistantViewModel: ObservableObject {
                 isError: true
             ))
             persistSession()
-            return
+            return nil
         }
 
         let hostContext = buildHostContext()
+        let sessionID = activeSessionID
         isLoading = true
 
         currentTask = Task {
             defer {
-                isLoading = false
-                currentTask = nil
+                // Cancellation clears its own state synchronously. A cancelled
+                // older request must not clear a newer request's loading/task.
+                if !Task.isCancelled {
+                    isLoading = false
+                    currentTask = nil
+                }
             }
             do {
-                let result = try await AILLMClient.executeCodeModeRound(
-                    userText: text,
-                    config: config,
-                    history: conversationHistory,
-                    hostContext: hostContext
-                )
-                guard !Task.isCancelled else { return }
+                let result = try await executeRound(text, config, conversationHistory, hostContext)
+                guard !Task.isCancelled, activeSessionID == sessionID,
+                      AISessionStore.loadArchive().sessions.contains(where: { $0.id == sessionID }) else { return }
                 conversationHistory.append(AIChatMessage(role: .user, content: text))
                 conversationHistory.append(AIChatMessage(role: .assistant, content: result.reply))
                 bubbles.append(ChatBubble(isUser: false, text: result.reply, isError: false))
                 drafts = result.items
-            } catch is CancellationError {
-                return
             } catch {
-                guard !Task.isCancelled else { return }
-                bubbles.append(ChatBubble(
-                    isUser: false,
-                    text: error.localizedDescription,
-                    isError: true
-                ))
+                guard !Task.isCancelled, activeSessionID == sessionID else { return }
+                bubbles.append(ChatBubble(isUser: false, text: error.localizedDescription, isError: true))
                 persistSession()
             }
         }
+        return currentTask
     }
 
     func confirmSelectedItems() {
         let chosen = drafts.filter(\.selected)
-        guard !chosen.isEmpty, !isCommitting, let delegate = hostDelegate else { return }
+        guard !chosen.isEmpty, !isCommitting, !isLoading, let delegate = hostDelegate else { return }
+        let sessionID = activeSessionID
         isCommitting = true
         let payload = chosen.map { AICommitItemObjC(from: $0) }
         delegate.aiCommitItems(payload) { [weak self] success, errorMessage in
             Task { @MainActor in
                 guard let self else { return }
                 self.isCommitting = false
+                guard self.activeSessionID == sessionID,
+                      AISessionStore.loadArchive().sessions.contains(where: { $0.id == sessionID }) else { return }
                 if success {
                     let summary = AISessionStore.executionSummary(for: chosen)
+                    self.isUpdatingSession = true
                     self.conversationHistory.append(AIChatMessage(role: .assistant, content: summary))
                     self.bubbles.append(ChatBubble(isUser: false, text: summary, isError: false))
                     self.drafts.removeAll()
-                    delegate.aiClosePopover()
+                    self.isUpdatingSession = false
+                    if self.persistSession() { delegate.aiClosePopover() }
                 } else if let errorMessage, !errorMessage.isEmpty {
                     self.bubbles.append(ChatBubble(isUser: false, text: errorMessage, isError: true))
                     self.persistSession()
@@ -363,18 +390,19 @@ struct AIAssistantPopoverView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            headerBar
+            headerBar.disabled(vm.isCommitting)
             Divider()
             contentArea
             if !vm.drafts.isEmpty {
                 Divider()
-                stagingSection
+                stagingSection.disabled(vm.isCommitting)
             }
             Divider()
             inputBar
         }
         .frame(width: 340)
         .frame(minHeight: 280, maxHeight: 520)
+        .onDisappear { vm.cancelCurrentRequest() }
     }
 
     private var headerBar: some View {
@@ -747,11 +775,11 @@ struct AIAssistantPopoverView: View {
         return kind.defaultModel
     }
 
-    @objc public static func switchProtocolIndex(_ index: Int) {
+    @objc public static func switchProtocolIndex(_ index: Int) throws {
         let kind = allProtocols.indices.contains(index) ? allProtocols[index] : .openAICompatible
         var cfg = AIConfigStore.shared.load()
         cfg.switchProtocol(to: kind)
-        AIConfigStore.shared.save(cfg)
+        try AIConfigStore.shared.save(cfg)
     }
 
     @objc public static func saveConfig(
@@ -760,7 +788,7 @@ struct AIAssistantPopoverView: View {
         model: String,
         apiKey: String,
         customInstructions: String
-    ) {
+    ) throws {
         let kind = allProtocols.indices.contains(protocolIndex) ? allProtocols[protocolIndex] : .openAICompatible
         let cfg = AIConfig(
             protocolKind: kind,
@@ -769,45 +797,57 @@ struct AIAssistantPopoverView: View {
             apiKey: apiKey,
             customInstructions: customInstructions
         )
-        AIConfigStore.shared.save(cfg)
+        try AIConfigStore.shared.save(cfg)
     }
 
     @objc public static func cacheSizeDescription() -> String {
         AISessionStore.cacheSizeDescription()
     }
 
-    @objc public static func clearSessionAndCache() {
-        AISessionStore.clearCache()
+    @objc public static func clearSessionAndCache() throws {
+        try AISessionStore.clearCache()
     }
 
-    @objc public static func removeAllAppResidues() {
-        // 1. Clear AI session & URL cache
-        AISessionStore.clearCache()
-        // 2. Delete Keychain secret
-        SystemAIKeychainStore().writeKey("", account: "default")
+    @objc public static func removeAllAppResidues() throws {
+        var failures: [String] = []
+        func attempt(_ operation: () throws -> Void) {
+            do { try operation() }
+            catch { failures.append(error.localizedDescription) }
+        }
         let fm = FileManager.default
+        func remove(_ url: URL) {
+            do { try fm.removeItem(at: url) }
+            catch let error as CocoaError where error.code == .fileNoSuchFile { }
+            catch { failures.append("\(url.path): \(error.localizedDescription)") }
+        }
+
+        attempt { try AISessionStore.clearCache() }
+        attempt { try SystemAIKeychainStore().writeKey("", account: "default") }
         let bundleID = Bundle.main.bundleIdentifier ?? "com.wutongyuonce.Itsycal"
-        // 3. Remove Application Support/<bundleID>
         if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
-            try? fm.removeItem(at: appSupport.appendingPathComponent(bundleID, isDirectory: true))
+            remove(appSupport.appendingPathComponent(bundleID, isDirectory: true))
         }
-        // 4. Remove Caches/<bundleID>
         if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
-            try? fm.removeItem(at: caches.appendingPathComponent(bundleID, isDirectory: true))
+            remove(caches.appendingPathComponent(bundleID, isDirectory: true))
         }
-        // 5. Remove App Group shared container (widget snapshot & navigation defaults)
         if let groupID = Bundle.main.object(forInfoDictionaryKey: "WeekAppGroup") as? String, !groupID.isEmpty {
             UserDefaults(suiteName: groupID)?.removePersistentDomain(forName: groupID)
             if let groupURL = fm.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
-                try? fm.removeItem(at: groupURL)
+                remove(groupURL)
+            } else {
+                failures.append("无法访问小组件共享容器 \(groupID)")
             }
         }
-        // 6. Remove standard UserDefaults domain & plist
         UserDefaults.standard.removePersistentDomain(forName: bundleID)
-        UserDefaults.standard.synchronize()
+        if !UserDefaults.standard.synchronize() {
+            failures.append("无法清除应用偏好设置")
+        }
         if let library = fm.urls(for: .libraryDirectory, in: .userDomainMask).first {
-            let prefsPlist = library.appendingPathComponent("Preferences/\(bundleID).plist")
-            try? fm.removeItem(at: prefsPlist)
+            remove(library.appendingPathComponent("Preferences/\(bundleID).plist"))
+        }
+        if !failures.isEmpty {
+            throw NSError(domain: bundleID + ".Uninstall", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "清理未全部完成：\n" + failures.joined(separator: "\n")])
         }
     }
 }

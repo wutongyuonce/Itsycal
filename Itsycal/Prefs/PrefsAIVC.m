@@ -118,7 +118,12 @@
 - (void)viewWillDisappear
 {
     [super viewWillDisappear];
-    [self saveToStore];
+    if (![self saveToStore]) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"AI 设置未保存";
+        alert.informativeText = _statusLabel.stringValue;
+        [alert runModal];
+    }
 }
 
 - (void)reloadFromStore
@@ -135,16 +140,24 @@
 
 - (void)protocolChanged:(id)sender
 {
-    [self saveToStore];
+    // Text edits already save as they change. Preserve the stored old kind
+    // until switchProtocolIndex applies the new protocol's defaults.
     NSInteger newIdx = _protocolPopup.indexOfSelectedItem;
-    [AIAssistantBridge switchProtocolIndex:newIdx];
+    NSError *error = nil;
+    if (![AIAssistantBridge switchProtocolIndex:newIdx error:&error]) {
+        [[NSAlert alertWithError:error] runModal];
+    }
     [self reloadFromStore];
 }
 
 - (void)clearCacheClicked:(id)sender
 {
-    [AIAssistantBridge clearSessionAndCache];
-    _cacheInfoLabel.stringValue = NSLocalizedString(@"Cleared (0 KB)", @"");
+    NSError *error = nil;
+    if ([AIAssistantBridge clearSessionAndCacheAndReturnError:&error]) {
+        _cacheInfoLabel.stringValue = NSLocalizedString(@"Cleared (0 KB)", @"");
+    } else {
+        [[NSAlert alertWithError:error] runModal];
+    }
 }
 
 - (void)controlTextDidChange:(NSNotification *)obj
@@ -152,13 +165,20 @@
     [self saveToStore];
 }
 
-- (void)saveToStore
+- (BOOL)saveToStore
 {
-    [AIAssistantBridge saveConfigWithProtocolIndex:_protocolPopup.indexOfSelectedItem
-                                           baseURL:_baseURLField.stringValue
-                                             model:_modelField.stringValue
-                                            apiKey:_apiKeyField.stringValue
-                                customInstructions:_instructionsField.stringValue];
+    NSError *error = nil;
+    BOOL saved = [AIAssistantBridge saveConfigWithProtocolIndex:_protocolPopup.indexOfSelectedItem
+                                                      baseURL:_baseURLField.stringValue
+                                                        model:_modelField.stringValue
+                                                       apiKey:_apiKeyField.stringValue
+                                           customInstructions:_instructionsField.stringValue
+                                                        error:&error];
+    _statusLabel.stringValue = saved
+        ? NSLocalizedString(@"Use ⌘K or the ✨ button in Itsycal to create or delete events and reminders with natural language.", @"")
+        : error.localizedDescription;
+    _statusLabel.textColor = saved ? NSColor.secondaryLabelColor : NSColor.systemRedColor;
+    return saved;
 }
 
 @end

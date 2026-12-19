@@ -346,35 +346,39 @@ static NSArray<NSString *> *ObservedDefaultsKeys(void)
     }
     
     [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
-    
-    if (_ec.calendarAccessGranted == NO) {
-        NSAlert *alert = [NSAlert new];
+
+    if ([_ec hasWritableCalendarForEntityType:EKEntityTypeEvent] ||
+        [_ec hasWritableCalendarForEntityType:EKEntityTypeReminder]) {
+        [self showEventPopoverForEditingItem:nil];
+        return;
+    }
+    if (_ec.remindersAuthorizationStatus == EKAuthorizationStatusNotDetermined) {
+        __weak typeof(self) weakSelf = self;
+        [_ec requestRemindersAccessWithCompletion:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if ([strongSelf->_ec hasWritableCalendarForEntityType:EKEntityTypeReminder]) {
+                [strongSelf showEventPopoverForEditingItem:nil];
+                return;
+            }
+            [strongSelf _presentNoModifiableCalendarAlert];
+        }];
+        return;
+    }
+    [self _presentNoModifiableCalendarAlert];
+}
+
+- (void)_presentNoModifiableCalendarAlert
+{
+    NSAlert *alert = [NSAlert new];
+    if (!_ec.calendarAccessGranted && _ec.remindersAuthorizationStatus != EKAuthorizationStatusFullAccess) {
         alert.messageText = NSLocalizedString(@"Calendar access was denied.", @"");
         alert.informativeText = NSLocalizedString(@"Itsycal is more useful when you allow it to add events to your calendars. You can change this setting in System Settings › Privacy & Security › Calendars.", @"");
-        [alert runModal];
-        return;
-    }
-    
-    // Confirm that there are calendars which can be modified
-    // and hold events (not just reminder lists).
-    BOOL atLeastOneModifiableCalendar = NO;
-    for (id obj in [_ec sourcesAndCalendars]) {
-        if ([obj isKindOfClass:[CalendarInfo class]] && 
-            ((CalendarInfo *)obj).calendar.allowsContentModifications &&
-            (((CalendarInfo *)obj).calendar.allowedEntityTypes & EKEntityMaskEvent)) {
-            atLeastOneModifiableCalendar = YES;
-            break;
-        }
-    }
-    if (atLeastOneModifiableCalendar == NO) {
-        NSAlert *alert = [NSAlert new];
+    } else {
         alert.messageText = NSLocalizedString(@"There are no modifiable calendars.", @"");
         alert.informativeText = NSLocalizedString(@"Itsycal cannot create a new event unless there is at least one calendar you have permission to modify.", @"");
-        [alert runModal];
-        return;
     }
-
-    [self showEventPopoverForEditingItem:nil];
+    [alert runModal];
 }
 
 - (void)showEventPopoverForEditingItem:(EventInfo *)editingItem
@@ -1791,6 +1795,7 @@ static NSArray<NSString *> *ObservedDefaultsKeys(void)
     if ([keyPath isEqualToString:kShowEventDays]) {
         // More agenda days can extend the fetch range (see -fetchEndDate).
         // Fetching does nothing if those days are already cached.
+        _showWidgetDay = NO;
         [self updateAgenda];
         [_ec fetchEvents];
     }
@@ -2088,13 +2093,7 @@ static NSArray<NSString *> *ObservedDefaultsKeys(void)
             rem.notes = item.notes;
             rem.calendar = targetList;
             rem.priority = item.priority;
-            NSCalendarUnit units = NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay;
-            if (item.hasTime) {
-                units |= (NSCalendarUnitHour | NSCalendarUnitMinute);
-            }
-            NSDateComponents *dueComp = [_nsCal components:units fromDate:item.startDate];
-            dueComp.calendar = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
-            if (item.hasTime) dueComp.timeZone = [NSTimeZone localTimeZone];
+            NSDateComponents *dueComp = [EventCenter reminderDateComponentsForDate:item.startDate hasTime:item.hasTime];
             rem.dueDateComponents = dueComp;
             if (rule) {
                 rem.startDateComponents = [dueComp copy];
@@ -2135,16 +2134,15 @@ static NSArray<NSString *> *ObservedDefaultsKeys(void)
 
 - (EKEvent *)_resolveEventToDelete:(AICommitItemObjC *)item
 {
+    // A known identifier must match the exact occurrence. Title matching is
+    // only for proposals that never named an item, so a deleted occurrence
+    // cannot fall through to the series' first event or a same-title sibling.
     if (item.targetIdentifier.length > 0) {
-        EKEvent *byID = [_ec eventWithIdentifier:item.targetIdentifier];
-        if (byID) return byID;
+        return [_ec eventWithIdentifier:item.targetIdentifier startDate:item.startDate];
     }
     for (NSDate *day in _filteredEventsForDate) {
         for (EventInfo *info in _filteredEventsForDate[day]) {
             if (!info.event) continue;
-            if (item.targetIdentifier.length > 0 && [info.event.eventIdentifier isEqualToString:item.targetIdentifier]) {
-                return info.event;
-            }
             if ([info.event.title isEqualToString:item.title] &&
                 [_nsCal isDate:info.event.startDate inSameDayAsDate:item.startDate]) {
                 return info.event;
@@ -2163,9 +2161,10 @@ static NSArray<NSString *> *ObservedDefaultsKeys(void)
 
 - (EKReminder *)_resolveReminderToDelete:(AICommitItemObjC *)item
 {
+    // Same rule as events: once an identifier is given, a title match must not
+    // delete a different reminder.
     if (item.targetIdentifier.length > 0) {
-        EKReminder *byID = [_ec reminderWithIdentifier:item.targetIdentifier];
-        if (byID) return byID;
+        return [_ec reminderWithIdentifier:item.targetIdentifier];
     }
     for (EKReminder *rem in [_ec allIncompleteReminders]) {
         if ([rem.title isEqualToString:item.title]) return rem;

@@ -14,7 +14,7 @@ extension WeekSnapshot {
         let eventCalendars = store.calendars(for: .event)
 
         let status: String
-        var items: [WidgetSourceItem] = []
+        var items: [WidgetSourceItem]? = []
         if EKEventStore.authorizationStatus(for: .event) != .fullAccess {
             status = "permission"
         } else if eventCalendars.isEmpty {
@@ -23,7 +23,7 @@ extension WeekSnapshot {
             status = "ready"
             let predicate = store.predicateForEvents(withStart: interval.start, end: interval.end, calendars: eventCalendars)
             for event in store.events(matching: predicate) where !event.isDeclinedByCurrentUser {
-                items.append(WidgetSourceItem(
+                items?.append(WidgetSourceItem(
                     id: event.calendarItemIdentifier,
                     title: event.title ?? "",
                     start: event.startDate,
@@ -34,7 +34,11 @@ extension WeekSnapshot {
                 ))
             }
             if EKEventStore.authorizationStatus(for: .reminder) == .fullAccess {
-                items += await incompleteReminders(in: interval, store: store, calendar: calendar)
+                if let reminders = await incompleteReminders(in: interval, store: store, calendar: calendar) {
+                    items?.append(contentsOf: reminders)
+                } else {
+                    items = nil
+                }
             }
         }
         return WidgetSnapshotBuilder.snapshot(
@@ -43,11 +47,12 @@ extension WeekSnapshot {
         )
     }
 
-    private static func incompleteReminders(in interval: DateInterval, store: EKEventStore, calendar: Calendar) async -> [WidgetSourceItem] {
+    private static func incompleteReminders(in interval: DateInterval, store: EKEventStore, calendar: Calendar) async -> [WidgetSourceItem]? {
         let predicate = store.predicateForIncompleteReminders(withDueDateStarting: interval.start, ending: interval.end, calendars: nil)
-        let reminders: [EKReminder] = await withCheckedContinuation { continuation in
-            store.fetchReminders(matching: predicate) { continuation.resume(returning: $0 ?? []) }
+        let reminders: [EKReminder]? = await withCheckedContinuation { continuation in
+            store.fetchReminders(matching: predicate) { continuation.resume(returning: $0) }
         }
+        guard let reminders else { return nil }
         return reminders.compactMap { reminder in
             guard let (due, hasTime) = reminder.dueDateAndHasTime else { return nil }
             let date = hasTime ? due : calendar.startOfDay(for: due)

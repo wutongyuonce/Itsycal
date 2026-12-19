@@ -22,9 +22,14 @@ struct WeekEvent: Codable {
         return continues ? time + " →" : time
     }
 
-    /// True when this is a timed item on its ending day and its time has passed at `now`.
+    /// When this day's timed row should dim; all-day and continuing rows do not.
+    var dimmingDate: Date? {
+        guard !allDay && !spansDay && !continues else { return nil }
+        return Date(timeIntervalSince1970: end)
+    }
+
     func isEndedOnDay(at now: Date) -> Bool {
-        !allDay && !spansDay && !continues && end <= now.timeIntervalSince1970
+        dimmingDate.map { $0 <= now } ?? false
     }
 }
 
@@ -196,30 +201,49 @@ enum WeekDates {
         min(4, max(0, Int((height - reservedHeight(compact: compact)) / eventPitch(compact: compact))))
     }
 
-    /// Now, each of the next 14 local midnights, any upcoming event/reminder end
-    /// times later today, and, if later than now, the moment the next-period view expires.
+    /// WidgetKit drops the whole timeline when its archive reaches about 10MB.
+    /// Each entry is a fully rendered view, so a 14-day schedule (the old
+    /// horizon) was rejected and the desktop widget stayed on its placeholder.
+    /// The provider reloads at this interval; entries only need to cover it.
+    static let reloadInterval: TimeInterval = 3600
+
+    /// Now, the next local midnight when it falls inside the reload window,
+    /// visible timed-row endings in that window, and the next-period expiry.
     static func timelineDates(
         from date: Date,
         calendar: Calendar,
         navigation: PeriodNavigation? = nil,
-        snapshot: WeekSnapshot? = nil
+        snapshot: WeekSnapshot? = nil,
+        period: WidgetPeriod = .week,
+        compact: Bool = false,
+        widgetHeight: Double = 344
     ) -> [Date] {
-        let midnight = calendar.startOfDay(for: date)
-        let nextMidnight = calendar.date(byAdding: .day, value: 1, to: midnight)!
+        let horizon = date.addingTimeInterval(reloadInterval)
         var dates: Set<Date> = [date]
-        for offset in 1...14 {
-            dates.insert(calendar.date(byAdding: .day, value: offset, to: midnight)!)
-        }
-        if let until = navigation?.until, until > date {
+        let nextMidnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: date))!
+        if nextMidnight <= horizon { dates.insert(nextMidnight) }
+        if let until = navigation?.until, until > date, until <= horizon {
             dates.insert(until)
         }
-        if let todayEvents = snapshot?.days[key(date, calendar: calendar)] {
-            for event in todayEvents where !event.allDay && !event.spansDay && !event.continues {
-                let endDate = Date(timeIntervalSince1970: event.end)
-                if endDate > date && endDate < nextMidnight {
+        let layout = WidgetLayout(compact: compact)
+        let weekStart = snapshot?.weekStart ?? 1
+        // Four weeks give the largest month-cell capacity; inspect no more
+        // than that many rows even when a day's overflow is very large.
+        let limit = layout.capacity(for: period, widgetHeight: widgetHeight, dayCount: 28)
+        let lastDay = calendar.startOfDay(for: horizon)
+        var day = calendar.startOfDay(for: date)
+        while day <= lastDay {
+            for (index, event) in (snapshot?.days[key(day, calendar: calendar)] ?? []).prefix(limit).enumerated() {
+                guard let endDate = event.dimmingDate, endDate > date, endDate <= horizon else { continue }
+                let shown = navigation?.shown(at: endDate) ?? endDate
+                let shownDays = period.days(containing: shown, weekStart: weekStart, calendar: calendar)
+                if shownDays.contains(day),
+                   index < layout.capacity(for: period, widgetHeight: widgetHeight, dayCount: shownDays.count) {
                     dates.insert(endDate)
                 }
             }
+            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            day = next
         }
         return dates.sorted()
     }
@@ -236,6 +260,27 @@ enum MonthDates {
             day = calendar.date(byAdding: .day, value: 7, to: day)!
         }
         return weeks
+    }
+}
+
+/// Fixed chrome geometry shared by rendering and timeline visibility. End-time
+/// entries are useful only for rows that actually fit in the widget.
+struct WidgetLayout {
+    let compact: Bool
+    var padding: Double { compact ? 8 : 16 }
+    var spacing: Double { compact ? 4 : 8 }
+    var headerHeight: Double { compact ? 16 : 18 }
+    static let weekdayHeight: Double = 11
+
+    func capacity(for period: WidgetPeriod, widgetHeight: Double, dayCount: Int) -> Int {
+        let contentHeight = max(0, widgetHeight - 2 * padding - headerHeight - spacing)
+        switch period {
+        case .week:
+            return WeekDates.capacity(height: contentHeight, compact: compact)
+        case .month:
+            let gridHeight = max(0, contentHeight - Self.weekdayHeight - spacing)
+            return MonthLayout.eventRows(cellHeight: gridHeight / Double(dayCount / 7))
+        }
     }
 }
 

@@ -357,7 +357,10 @@ static const NSInteger kCustomRepeatTag = -1;
     _alarmsModified = NO;
     _kindControl.hidden = (self.editingItem != nil);
     if (!self.editingItem) {
-        _kindControl.selectedSegment = 0;
+        BOOL canWriteEvents = [self.ec hasWritableCalendarForEntityType:EKEntityTypeEvent];
+        BOOL canWriteReminders = [self.ec hasWritableCalendarForEntityType:EKEntityTypeReminder];
+        [_kindControl setEnabled:canWriteEvents forSegment:0];
+        _kindControl.selectedSegment = (!canWriteEvents && canWriteReminders) ? 1 : 0;
     }
 
     if (self.editingItem) {
@@ -402,12 +405,15 @@ static const NSInteger kCustomRepeatTag = -1;
         return;
     }
     EKEntityMask mask = [self isReminderMode] ? EKEntityMaskReminder : EKEntityMaskEvent;
-    if (![self populateCalendarPopupForEntityMask:mask selectedCalendarID:nil] && [self isReminderMode]) {
+    if (![self populateCalendarPopupForEntityMask:mask selectedCalendarID:nil]) {
         NSAlert *alert = [NSAlert new];
-        alert.messageText = NSLocalizedString(@"No modifiable reminder list found. Enable Reminders in Settings › Events.", @"");
+        alert.messageText = [self isReminderMode]
+            ? NSLocalizedString(@"No modifiable reminder list found. Enable Reminders in Settings › Events.", @"")
+            : NSLocalizedString(@"There are no modifiable calendars.", @"");
         [alert runModal];
-        _kindControl.selectedSegment = 0;
-        [self populateCalendarPopupForEntityMask:EKEntityMaskEvent selectedCalendarID:nil];
+        _kindControl.selectedSegment = [self isReminderMode] ? 0 : 1;
+        EKEntityMask fallbackMask = [self isReminderMode] ? EKEntityMaskReminder : EKEntityMaskEvent;
+        [self populateCalendarPopupForEntityMask:fallbackMask selectedCalendarID:nil];
     }
     [self updateModeVisibility];
     [self populateAlertPopup];
@@ -455,7 +461,9 @@ static const NSInteger kCustomRepeatTag = -1;
     _defaultAlertKept = YES;
     _saveButton.enabled = NO;
 
-    [self populateCalendarPopupForEntityMask:EKEntityMaskEvent selectedCalendarID:[self.ec defaultCalendarIdentifier]];
+    EKEntityMask initialMask = [self isReminderMode] ? EKEntityMaskReminder : EKEntityMaskEvent;
+    NSString *initialCalID = [self isReminderMode] ? [self.ec defaultReminderCalendarIdentifier] : [self.ec defaultCalendarIdentifier];
+    [self populateCalendarPopupForEntityMask:initialMask selectedCalendarID:initialCalID];
     [self populateAlertPopup];
 }
 
@@ -694,6 +702,7 @@ static const NSInteger kCustomRepeatTag = -1;
 
 - (void)calPopupChanged:(id)sender
 {
+    if (self.editingItem != nil) return;
     _alarmsModified = YES;
     NSArray<NSNumber *> *alertIndexes = [self alertIndexesWithoutDefault];
     [self populateAlertPopup];
@@ -907,6 +916,11 @@ static const NSInteger kCustomRepeatTag = -1;
     NSString *notes = [_notes.string stringByTrimmingCharactersInSet:whitespaceSet];
     item.notes = notes.length > 0 ? notes : nil;
 
+    if (updateRecurrence && _repPopup.selectedItem.tag != kCustomRepeatTag) {
+        EKRecurrenceRule *rule = [self selectedRecurrenceRule];
+        item.recurrenceRules = rule ? @[rule] : nil;
+    }
+
     if ([item isKindOfClass:[EKEvent class]]) {
         EKEvent *event = (EKEvent *)item;
         NSString *loc = [_location.stringValue stringByTrimmingCharactersInSet:whitespaceSet];
@@ -918,27 +932,14 @@ static const NSInteger kCustomRepeatTag = -1;
     }
     else if ([item isKindOfClass:[EKReminder class]]) {
         EKReminder *reminder = (EKReminder *)item;
-        NSCalendarUnit units = NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay;
-        if (!isAllDay) {
-            units |= (NSCalendarUnitHour | NSCalendarUnitMinute);
+        NSDate *origStart = self.editingItem.startDate ?: [NSDate distantPast];
+        BOOL dueChanged = (self.editingItem == nil) || (isAllDay != self.editingItem.isRealAllDay) ||
+            (isAllDay ? ![self.cal isDate:startDate inSameDayAsDate:origStart] : fabs([startDate timeIntervalSinceDate:origStart]) >= 30.0);
+        if (dueChanged || updateRecurrence) {
+            NSDateComponents *dueComp = [EventCenter reminderDateComponentsForDate:startDate hasTime:!isAllDay];
+            reminder.dueDateComponents = dueComp;
+            reminder.startDateComponents = reminder.hasRecurrenceRules ? [dueComp copy] : nil;
         }
-        NSDateComponents *dueComp = [self.cal components:units fromDate:startDate];
-        dueComp.calendar = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
-        if (!isAllDay) dueComp.timeZone = [NSTimeZone localTimeZone];
-        reminder.dueDateComponents = dueComp;
-        if (updateRecurrence && [self selectedRecurrenceRule] != nil) {
-            reminder.startDateComponents = [dueComp copy];
-        }
-    }
-
-    if (updateRecurrence && _repPopup.selectedItem.tag != kCustomRepeatTag) {
-        EKRecurrenceRule *rule = [self selectedRecurrenceRule];
-        item.recurrenceRules = rule ? @[rule] : nil;
-    }
-
-    if ([item isKindOfClass:[EKReminder class]]) {
-        EKReminder *reminder = (EKReminder *)item;
-        reminder.startDateComponents = reminder.hasRecurrenceRules ? [reminder.dueDateComponents copy] : nil;
     }
 
     if (updateAlarms) {

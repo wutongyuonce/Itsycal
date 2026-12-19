@@ -38,6 +38,8 @@
 
 - (EKEvent *)newEvent;
 - (EKReminder *)newReminder;
++ (NSDateComponents *)reminderDateComponentsForDate:(NSDate *)date hasTime:(BOOL)hasTime;
+- (BOOL)hasWritableCalendarForEntityType:(EKEntityType)entityType;
 
 // Atomically save new events/reminders and delete specified existing events/reminders
 // in one store commit, registering a single combined undo/redo action with undoManager.
@@ -50,6 +52,9 @@
                                    error:(NSError **)error;
 
 - (EKEvent *)eventWithIdentifier:(NSString *)identifier;
+// Resolve only the occurrence with this identifier AND exact start date, or nil.
+// Includes calendars outside the current agenda selection.
+- (EKEvent *)eventWithIdentifier:(NSString *)identifier startDate:(NSDate *)startDate;
 - (EKReminder *)reminderWithIdentifier:(NSString *)identifier;
 - (NSArray<EKEvent *> *)eventsFromDate:(NSDate *)startDate toDate:(NSDate *)endDate;
 - (NSArray<EKReminder *> *)allIncompleteReminders;
